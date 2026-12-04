@@ -127,6 +127,10 @@ Minimize or close the window to keep AudioMirror running in the system tray.
 The tray menu can open the window, start/stop mirroring, open the speaker test,
 open Windows sound settings, show help, or exit the app.
 
+AudioMirror aligns the outputs automatically in shared-mode WASAPI. It timestamps captured frames against QPC, keeps a common frame history, and uses each output stream clock to schedule and gradually resample its own read position. The schedule starts with a 100 ms software timing reserve before application of the manual offsets. If an output clock cannot be read, it continues using padding for approximate timing.
+
+The auto-sync status reports the estimated T2−T1 timing residual after manual offsets, the individual errors against the source-based targets, correction in ppm, and glitch counters. HDMI/DP raw values come from the driver when available. They have no confirmed unit or unknown-value convention in the Windows documentation and are used for diagnostics only.
+
 The status area starts with a human-readable state such as `Running normally`,
 `No source audio`, `Waiting for devices`, or `Target buffer dropping frames`.
 Raw captured/written counters remain visible below for diagnostics. If no
@@ -168,6 +172,8 @@ dotnet publish .\AudioMirrorApp\AudioMirrorApp.csproj -c Release -r win-x64 --se
 ```
 
 The app has no NuGet package dependencies.
+
+Run the deterministic synchronization tests with `dotnet run --project AudioMirror.SyncTests -c Release`. The optional `-- --hardware` argument runs a short digital-silence smoke test on the Realtek Digital Output and the two PL2492H endpoints described above, using Split L/R.
 
 Build the installer package:
 

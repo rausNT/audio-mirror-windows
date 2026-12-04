@@ -1,0 +1,267 @@
+using System.Buffers.Binary;
+using System.Runtime.InteropServices;
+using AudioMirrorApp;
+
+if (args.Contains("--hardware"))
+{
+    var devices = CoreAudio.GetRenderDevices();
+    var source = devices.Single(device => device.Name.Contains("Realtek Digital Output", StringComparison.Ordinal));
+    var left = devices.Single(device => device.Name.StartsWith("PL2492H Left (", StringComparison.Ordinal));
+    var right = devices.Single(device => device.Name.StartsWith("PL2492H (", StringComparison.Ordinal));
+    using var engine = new WasapiMirrorEngine(source, left, right, null, 1, 1, 1, 0, 0, 0, true);
+    Console.WriteLine(engine.Format.DisplayName);
+    Console.WriteLine($"HDMI/DP raw: {engine.FirstJackLatency?.ToString() ?? "unavailable"} / {engine.SecondJackLatency?.ToString() ?? "unavailable"}");
+
+    // Feed digital silence through the source stream without changing the system's routing or volume.
+    var client = CoreAudio.ActivateAudioClient(source.Device);
+    CoreAudio.IAudioRenderClient? render = null;
+    client.GetMixFormat(out var format);
+    try
+    {
+        var session = Guid.Empty;
+        client.Initialize(CoreAudio.ShareMode.Shared, CoreAudio.StreamFlags.None,
+            CoreAudio.RefTimesPerSecond / 10, 0, format, ref session);
+        var iid = CoreAudio.IAudioRenderClientId;
+        client.GetService(ref iid, out var service);
+        render = (CoreAudio.IAudioRenderClient)service;
+        client.GetBufferSize(out var size);
+        render.GetBuffer(size, out _);
+        render.ReleaseBuffer(size, CoreAudio.BufferFlags.Silent);
+        client.Start();
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var nextReport = 1;
+        while (stopwatch.Elapsed.TotalSeconds < 8)
+        {
+            client.GetCurrentPadding(out var padding);
+            if (size > padding)
+            {
+                render.GetBuffer(size - padding, out _);
+                render.ReleaseBuffer(size - padding, CoreAudio.BufferFlags.Silent);
+            }
+            if (stopwatch.Elapsed.TotalSeconds >= nextReport)
+            {
+                Console.WriteLine(engine.Sync);
+                if (nextReport == 4)
+                {
+                    engine.UpdateSettings(1, 1, 1, 0, 65, 0, true);
+                }
+                nextReport++;
+            }
+            Thread.Sleep(5);
+        }
+        client.Stop();
+    }
+    finally
+    {
+        CoreAudio.CoTaskMemFree(format);
+        CoreAudio.ReleaseComObject(render);
+        CoreAudio.ReleaseComObject(client);
+    }
+
+    Console.WriteLine($"Capture {engine.CapturedFrames}, T1 {engine.FirstWrittenFrames} / missing {engine.FirstDroppedFrames}, T2 {engine.SecondWrittenFrames} / missing {engine.SecondDroppedFrames}");
+    Check(engine.LastError is null, engine.LastError?.ToString() ?? "Engine running");
+    Check(engine.CapturedFrames > 0 && engine.FirstWrittenFrames > 0 && engine.SecondWrittenFrames > 0,
+        "Expected loopback packets and submissions on both targets");
+    Check(engine.Sync is { SourceClockReliable: true, OutputClocksReliable: true, PairOffsetMs: double offset } &&
+        Math.Abs(offset) < 3, "Expected WASAPI clocks and convergence after changing the manual offset");
+    return;
+}
+
+var tests = new (string Name, Action Run)[]
+{
+    ("Independent readers preserve packet tails, silent packets and wraparound", SharedHistory),
+    ("PCM and float conversion preserve silence, sign and headroom before gain", SampleFormats),
+    ("WASAPI positions and QPC normalize onto one timeline", ClockUnits),
+    ("Capture recovers after bad timestamps, discontinuity and packetless idle", CaptureGaps),
+    ("Playback mapping relates submitted frames to the same content", Map),
+    ("Three independent clocks converge and maintain distinct manual offsets", SimulatedDrift),
+    ("SDK HDMI/DP sink info layout", JackLayout)
+};
+
+foreach (var (name, run) in tests)
+{
+    run();
+    Console.WriteLine($"PASS {name}");
+}
+
+static void SharedHistory()
+{
+    var history = new AudioFrameHistory(6, 2);
+    history.Append([128, 128, 192, 64, 224, 32, 255, 0], 4, 2, 8, false, 1);
+    var result = new float[2];
+    Check(history.Read(0, result), "T1 reads its first frame");
+    Check(history.Read(2, result), "T2 can read ahead");
+    Near(result[0], 0.75, 0);
+    history.AppendSilence(2);
+    Check(history.Read(1, result), "T1 can still read the remainder after a silent packet");
+    Near(result[0], 0.5, 0);
+    Near(result[1], -0.5, 0);
+    Check(history.Read(1.5, result), "Fractional read between queued frames");
+    Near(result[0], 0.625, 0);
+    Check(history.Read(4, result), "Silent packets occupy positions normally");
+    Near(result[0], 0, 0);
+    history.Append([160, 96, 176, 80], 2, 2, 8, false, 1);
+    Check(!history.Read(1, result), "Overrun is reported for the slow reader");
+    Check(history.Read(3, result), "Unexpired portion survives wrap");
+    Near(result[1], -1, 0);
+    Check(history.Read(7.5, result), "Final frame remains available without lookahead");
+    Near(result[0], 0.375, 0);
+    Check(!history.Read(8, result), "Underrun is reported and returns silence");
+    Near(result[0], 0, 0);
+    history.AppendSilence(100);
+    Check(history.End == 108 && history.Read(107, result) && result.All(x => x == 0),
+        "An idle gap longer than the ring advances frame indices without retaining stale samples");
+}
+
+static void SampleFormats()
+{
+    foreach (var (bits, valid, ieeeFloat) in new[] { (8, 8, false), (16, 16, false),
+        (24, 24, false), (32, 24, false), (32, 32, false), (32, 32, true) })
+    {
+        var bytes = new byte[bits / 8];
+        var history = new AudioFrameHistory(2, 1);
+        var sample = new float[1];
+        AudioFrameHistory.WriteSample(bytes, bits, valid, ieeeFloat, -0.75);
+        history.Append(bytes, 1, bytes.Length, bits, ieeeFloat, 0.5);
+        Check(history.Read(0, sample), "Encoded frame is readable");
+        Near(sample[0], -0.375, 0);
+        AudioFrameHistory.WriteSample(bytes, bits, valid, ieeeFloat, 0);
+        history.Append(bytes, 1, bytes.Length, bits, ieeeFloat, 1);
+        Check(history.Read(1, sample), "Encoded silence is readable");
+        Near(sample[0], 0, 0);
+    }
+
+    var buffer = new byte[4];
+    BinaryPrimitives.WriteSingleLittleEndian(buffer, float.NaN);
+    var floatHistory = new AudioFrameHistory(2, 1);
+    Near(floatHistory.Append(buffer, 1, 4, 32, true, 1), 0, 0);
+}
+
+static void ClockUnits()
+{
+    Near(AudioClockModel.QpcSeconds(913_456_789_000), 91_345.6789, 1e-8);
+    Near(AudioClockModel.StreamFrames(192_000, 384_000, 48_000), 24_000, 0);
+    Near(AudioClockModel.StreamFrames(22_050, 44_100, 48_000), 24_000, 0);
+
+    var clock = new AudioClockModel(48_000);
+    Check(clock.Observe(24_000, 1000), "First valid sample anchors the model");
+    Check(!clock.Observe(24_000, 1000.010), "Repeated position is ignored");
+    Check(!clock.Observe(30_000, 1000.010), "Timestamp outlier is ignored");
+    Near(clock.FrameAt(1000.020), 24_960, 1e-6);
+    Near(clock.TimeAt(24_960), 1000.020, 1e-9);
+    clock.Reset();
+    Check(!clock.HasSample && !clock.HasRate, "Reset invalidates the old stream epoch");
+}
+
+static void CaptureGaps()
+{
+    var timeline = new CaptureTimeline(48_000);
+    static ulong Qpc(double seconds) => (ulong)Math.Round(seconds * 10_000_000);
+    Check(timeline.Observe(0, 480, 10_000, Qpc(100), 100.010, true, false) == 0,
+        "Device frame zero is independent of capture history zero");
+    Check(timeline.Observe(480, 480, 999, 0, 100.020, false, false) == 0,
+        "Invalid packet keeps frame progression");
+    Check(timeline.Observe(960, 480, 10_960, Qpc(100.020), 100.030, true, false) == 0,
+        "Good timestamp after bad one rejoins timeline");
+    Check(timeline.Observe(1440, 480, 11_920, Qpc(100.040), 100.050, true, true) == 480,
+        "Known gap inserts exactly the missing frames");
+    var idle = timeline.Observe(2400, 480, 0, Qpc(100.500), 100.510, true, true);
+    Check(idle == 21_600 && timeline.Gaps == 2 && timeline.BadTimestamps == 1,
+        "Idle return with a reset device counter uses QPC");
+    Near(timeline.Clock.FrameAt(100.500), 24_000, 1e-6);
+
+    var earlyDelivery = new CaptureTimeline(48_000);
+    for (var i = 0; i <= 120; i++)
+    {
+        var time = 200 + i * 0.010;
+        earlyDelivery.Observe(i * 480, 480, (ulong)(i * 480), Qpc(time), time - 0.065, true, false);
+    }
+    Check(earlyDelivery.IsReliable(201.2) && earlyDelivery.BadTimestamps == 0,
+        "Loopback timestamps can legitimately precede source presentation by a buffer lead");
+}
+
+static void Map()
+{
+    var first = new PlaybackMap();
+    var second = new PlaybackMap();
+    first.Add(240, 40, 100, 1.01, 0);
+    second.Add(900, 45, 98, 1.002, 25);
+    Check(first.TryGet(250, out var a, out var firstDelay), "First mapping available");
+    Check(second.TryGet(900 + (a - 98) / 1.002, out var b, out var secondDelay), "Second mapping available");
+    Near(a, b, 1e-9);
+    Check(firstDelay == 0 && secondDelay == 25, "Manual delay stays attached to submitted content");
+    Check(!first.TryGet(280, out _, out _), "No estimate for unmapped silence");
+    first.Clear();
+    Check(!first.TryGet(250, out _, out _), "New epoch cannot read old mappings");
+}
+
+static void SimulatedDrift()
+{
+    const int nominalRate = 48_000;
+    const double interval = 0.010;
+    const double sourceRate = nominalRate * 1.00013;
+    var source = new AudioClockModel(nominalRate);
+    var outputRates = new[] { nominalRate * 1.0004, nominalRate * 0.99966, nominalRate * 1.00002 };
+    var epochs = new[] { 0.001, 0.017, 0.008 };
+    var outputs = outputRates.Select(_ => new AudioClockModel(nominalRate)).ToArray();
+    var cursors = new[] { -480.0, 480.0, -72.0 };
+    var delays = new[] { 0, 65, 110 };
+    var phase = new double[outputs.Length];
+    var worstPairMs = 0.0;
+
+    for (var tick = 2; tick < 60_002; tick++)
+    {
+        var time = tick * interval;
+        var jitter = 0.00015 * Math.Sin(tick * 0.91);
+        source.Observe(Math.Round(time * sourceRate), time + jitter);
+        if (tick == 30_000)
+        {
+            delays[1] += 90;
+        }
+
+        for (var i = 0; i < outputs.Length; i++)
+        {
+            var clock = outputs[i];
+            var rate = outputRates[i];
+            var rendered = (time - epochs[i]) * rate;
+            clock.Observe(Math.Round(rendered), time + jitter * (i - 1));
+            const double queued = 1440;
+            var tail = clock.TimeAt(rendered + queued);
+            var expected = PlaybackSync.SourcePosition(source, tail, delays[i]);
+            var step = PlaybackSync.ReadStep(expected - cursors[i], source.Rate, clock.Rate);
+            Check(step is > 0.89 and < 1.11, "Correction must be bounded");
+            var trueTail = time + queued / rate;
+            var ideal = (trueTail - PlaybackSync.BufferSeconds - delays[i] / 1000.0) * sourceRate;
+            phase[i] = (ideal - cursors[i]) / sourceRate * 1000;
+            cursors[i] += step * rate * interval;
+        }
+
+        if (tick is > 1000 and < 30_000 || tick > 31_000)
+        {
+            worstPairMs = Math.Max(worstPairMs, Math.Abs(phase[0] - phase[1]));
+            Check(phase.All(value => Math.Abs(value) < 0.5), "Each output should track the source");
+        }
+    }
+
+    Near(source.Rate, sourceRate, 1);
+    Check(worstPairMs < 0.5, "T1 and T2 converge after start and after live manual change");
+    Console.WriteLine($"  Maximum simulated T1/T2 residual after settling: {worstPairMs:F3} ms");
+}
+
+static void JackLayout()
+{
+    Check(Marshal.SizeOf<AudioJackInfo.SinkInfo>() == 96, "KSJACK_SINK_INFORMATION size");
+    Check(Marshal.OffsetOf<AudioJackInfo.SinkInfo>("AudioLatency").ToInt32() == 8, "AudioLatency offset");
+    Check(Marshal.OffsetOf<AudioJackInfo.SinkInfo>("PortLow").ToInt32() == 88, "LUID offset");
+}
+
+static void Check(bool condition, string message)
+{
+    if (!condition)
+    {
+        throw new InvalidOperationException(message);
+    }
+}
+
+static void Near(double actual, double expected, double tolerance) =>
+    Check(Math.Abs(actual - expected) <= tolerance, $"Expected {expected} ± {tolerance}, got {actual}");

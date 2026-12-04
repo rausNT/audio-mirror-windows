@@ -5,373 +5,308 @@ namespace AudioMirrorApp;
 
 internal sealed class WasapiMirrorEngine : IDisposable
 {
-    private enum ChannelMode
-    {
-        Stereo,
-        LeftToMono,
-        RightToMono
-    }
+    private enum ChannelMode { Stereo, LeftToMono, RightToMono }
 
-    private sealed class DelayBuffer
-    {
-        private readonly byte[] buffer;
-        private int offset;
-
-        public DelayBuffer(int bytes)
-        {
-            buffer = new byte[Math.Max(bytes, 1)];
-        }
-
-        public void Reset()
-        {
-            Array.Clear(buffer);
-            offset = 0;
-        }
-
-        public void Process(byte[] data, int bytes)
-        {
-            for (var i = 0; i < bytes; i++)
-            {
-                var delayed = buffer[offset];
-                buffer[offset] = data[i];
-                data[i] = delayed;
-                offset++;
-                if (offset == buffer.Length)
-                {
-                    offset = 0;
-                }
-            }
-        }
-    }
+    internal sealed record SyncSnapshot(
+        bool SourceActive, bool EstimatedTiming, bool SourceClockReliable, bool OutputClocksReliable,
+        double? PairOffsetMs, double? FirstErrorMs, double? SecondErrorMs,
+        double FirstPpm, double SecondPpm, long CaptureGaps, long BadTimestamps, long Underruns);
 
     private sealed class RenderSink : IDisposable
     {
-        private readonly object settingsLock = new();
-        private readonly CoreAudio.IAudioClient audioClient;
-        private readonly CoreAudio.IAudioRenderClient renderClient;
-        private readonly uint bufferFrames;
-        private readonly ushort blockAlign;
-        private readonly int sampleRate;
-        private readonly int channels;
-        private readonly int bits;
-        private readonly int validBits;
-        private readonly ushort formatTag;
-        private readonly Guid subFormat;
-        private byte[] transfer = [];
-        private DelayBuffer? delayBuffer;
-        private double gain;
-        private int delayMs;
-        private ChannelMode channelMode;
+        private sealed record Settings(double Gain, int DelayMs, ChannelMode Mode);
+
+        private readonly CoreAudio.IAudioClient client;
+        private readonly CoreAudio.IAudioRenderClient render;
+        private readonly CoreAudio.IAudioClock? clock;
+        private readonly ulong clockFrequency;
+        private readonly AudioClockModel clockModel;
+        private readonly PlaybackMap map = new();
+        private readonly uint fillFrames;
+        private readonly AudioFormatInfo format;
+        private readonly bool ieeeFloat;
+        private readonly byte[] transfer;
+        private readonly float[] samples;
+        private Settings settings;
+        private double? cursor;
+        private long submitted;
+        private double lastWriteTime;
+        private double lastClockQuery;
+        private int consecutiveUnderruns;
         private float level;
 
-        public RenderSink(
-            AudioDeviceInfo device,
-            IntPtr format,
-            long bufferDuration,
-            ushort blockAlign,
-            int sampleRate,
-            int channels,
-            int bits,
-            int validBits,
-            ushort formatTag,
-            Guid subFormat,
-            double gain,
-            int delayMs,
-            ChannelMode channelMode)
+        public RenderSink(CoreAudio.IMMDevice device, IntPtr waveFormat, AudioFormatInfo format,
+            double gain, int delayMs, ChannelMode mode)
         {
-            Name = device.Name;
-            this.blockAlign = blockAlign;
-            this.sampleRate = sampleRate;
-            this.channels = channels;
-            this.bits = bits;
-            this.validBits = validBits;
-            this.formatTag = formatTag;
-            this.subFormat = subFormat;
-            SetSettings(gain, delayMs, channelMode);
-
-            audioClient = CoreAudio.ActivateAudioClient(device.Device);
-            var session = Guid.Empty;
-            audioClient.Initialize(
-                CoreAudio.ShareMode.Shared,
-                CoreAudio.StreamFlags.AutoconvertPcm | CoreAudio.StreamFlags.SrcDefaultQuality,
-                bufferDuration,
-                0,
-                format,
-                ref session);
-
-            audioClient.GetBufferSize(out bufferFrames);
-
-            var serviceId = CoreAudio.IAudioRenderClientId;
-            audioClient.GetService(ref serviceId, out var service);
-            renderClient = (CoreAudio.IAudioRenderClient)service;
-        }
-
-        public string Name { get; }
-        public long WrittenFrames { get; private set; }
-        public long DroppedFrames { get; private set; }
-        public float Level => level;
-
-        public void SetSettings(double newGain, int newDelayMs, ChannelMode newChannelMode)
-        {
-            if (newGain <= 0 || newGain > 8)
+            this.format = format;
+            ieeeFloat = IsFloat(format);
+            settings = ValidateSettings(gain, delayMs, mode);
+            clockModel = new AudioClockModel(format.SampleRate);
+            samples = new float[format.Channels];
+            JackLatency = AudioJackInfo.ReadLatency(device);
+            client = CoreAudio.ActivateAudioClient(device);
+            try
             {
-                throw new ArgumentOutOfRangeException(nameof(newGain), "Gain must be from 0.01 to 8.");
-            }
+                var session = Guid.Empty;
+                client.Initialize(CoreAudio.ShareMode.Shared,
+                    CoreAudio.StreamFlags.AutoconvertPcm | CoreAudio.StreamFlags.SrcDefaultQuality,
+                    CoreAudio.RefTimesPerSecond / 10, 0, waveFormat, ref session);
+                client.GetBufferSize(out var bufferFrames);
+                client.GetDevicePeriod(out var period, out _);
+                var targetSeconds = Math.Max(0.040, 4 * period / (double)CoreAudio.RefTimesPerSecond);
+                fillFrames = Math.Min(bufferFrames, (uint)Math.Ceiling(targetSeconds * format.SampleRate));
+                transfer = new byte[checked((int)fillFrames * format.BlockAlign)];
 
-            if (newDelayMs < 0 || newDelayMs > 2000)
-            {
-                throw new ArgumentOutOfRangeException(nameof(newDelayMs), "Delay must be from 0 to 2000 ms.");
-            }
-
-            lock (settingsLock)
-            {
-                gain = newGain;
-                channelMode = newChannelMode;
-                if (delayMs != newDelayMs)
+                var iid = CoreAudio.IAudioRenderClientId;
+                client.GetService(ref iid, out var service);
+                render = (CoreAudio.IAudioRenderClient)service;
+                try
                 {
-                    delayMs = newDelayMs;
-                    var delayBytes = checked((int)(((long)sampleRate * delayMs / 1000) * blockAlign));
-                    delayBuffer = delayBytes > 0 ? new DelayBuffer(delayBytes) : null;
+                    iid = typeof(CoreAudio.IAudioClock).GUID;
+                    client.GetService(ref iid, out service);
+                    clock = (CoreAudio.IAudioClock)service;
+                    clock.GetFrequency(out clockFrequency);
+                }
+                catch (Exception ex) when (ex is COMException or UnauthorizedAccessException)
+                {
+                    // This output can still play using an estimate from padding.
                 }
             }
+            catch
+            {
+                CoreAudio.ReleaseComObject(render);
+                CoreAudio.ReleaseComObject(client);
+                throw;
+            }
+        }
+
+        public ushort? JackLatency { get; }
+        public long WrittenFrames { get; private set; }
+        public long DroppedFrames { get; private set; }
+        public long Underruns { get; private set; }
+        public float Level => Volatile.Read(ref level);
+        public double Ppm { get; private set; }
+
+        private static Settings ValidateSettings(double gain, int delayMs, ChannelMode mode)
+        {
+            if (!double.IsFinite(gain) || gain <= 0 || gain > 8)
+            {
+                throw new ArgumentOutOfRangeException(nameof(gain), "Gain must be from 0.01 to 8.");
+            }
+
+            ArgumentOutOfRangeException.ThrowIfNegative(delayMs);
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(delayMs, 2000);
+            return new Settings(gain, delayMs, mode);
+        }
+
+        public void SetSettings(double gain, int delayMs, ChannelMode mode) =>
+            Volatile.Write(ref settings, ValidateSettings(gain, delayMs, mode));
+
+        public void Prefill()
+        {
+            render.GetBuffer(fillFrames, out _);
+            render.ReleaseBuffer(fillFrames, CoreAudio.BufferFlags.Silent);
+            submitted = fillFrames;
         }
 
         public void Start()
         {
-            audioClient.Start();
+            client.Start();
+            lastWriteTime = Now();
         }
 
-        public void Stop()
+        public bool HasClock(double now) =>
+            clockModel.HasSample && now - clockModel.LastTime < 0.25;
+
+        public bool HasStableClock(double now) => HasClock(now) && clockModel.HasRate;
+
+        public bool TryGetPlayingFrame(double now, out double sourceFrame, out int delayMs)
         {
+            sourceFrame = 0;
+            delayMs = 0;
+            return HasClock(now) && map.TryGet(clockModel.FrameAt(now), out sourceFrame, out delayMs);
+        }
+
+        public void Pump(AudioFrameHistory history, AudioClockModel source, bool sourceActive)
+        {
+            client.GetCurrentPadding(out var padding);
+            var now = Now();
+            if (padding == 0)
+            {
+                // A starvation gap breaks the relationship between submitted frames and clock position.
+                // Restart the stream epoch, leaving the shared source history intact.
+                Underruns++;
+                if (++consecutiveUnderruns >= 5)
+                {
+                    throw new InvalidOperationException("WASAPI output repeatedly exhausted its buffer.");
+                }
+                client.Stop();
+                client.Reset();
+                clockModel.Reset();
+                lastClockQuery = 0;
+                map.Clear();
+                cursor = null;
+                Prefill();
+                Start();
+                return;
+            }
+
+            ObserveClock(now);
+            if (padding >= fillFrames)
+            {
+                if (now - lastWriteTime > 2)
+                {
+                    throw new InvalidOperationException("WASAPI output stopped consuming audio.");
+                }
+                return;
+            }
+
+            var frames = (int)(fillFrames - padding);
+            var current = Volatile.Read(ref settings);
+            var clockAvailable = HasClock(now);
+            var outputRate = clockAvailable ? clockModel.Rate : format.SampleRate;
+            // Stream frame submitted is the next frame to append. Padding is only a fallback.
+            var tailTime = clockAvailable ? clockModel.TimeAt(submitted) : now + padding / outputRate;
+            var desired = source.HasSample
+                ? PlaybackSync.SourcePosition(source, tailTime, current.DelayMs)
+                : 0;
+            var position = cursor ?? desired;
+            var step = PlaybackSync.ReadStep(desired - position, source.Rate, outputRate);
+            Ppm = (step - 1) * 1_000_000;
+
+            var firstContent = -1;
+            var contentFrames = 0;
+            var bytes = format.Bits / 8;
+            var validBits = format.ValidBits is > 0 && format.ValidBits <= format.Bits
+                ? format.ValidBits : format.Bits;
+            var selectedChannel = current.Mode == ChannelMode.RightToMono ? 1 : 0;
+            var split = current.Mode != ChannelMode.Stereo && format.Channels >= 2;
+            var peak = 0f;
+            for (var i = 0; i < frames; i++)
+            {
+                var frame = position + i * step;
+                if (source.HasSample && history.Read(frame, samples))
+                {
+                    contentFrames++;
+                    if (firstContent < 0)
+                    {
+                        firstContent = i;
+                    }
+                }
+                else
+                {
+                    if (source.HasSample && frame >= 0 &&
+                        (frame < history.Start || sourceActive && frame >= history.End))
+                    {
+                        DroppedFrames++;
+                    }
+                }
+
+                for (var channel = 0; channel < format.Channels; channel++)
+                {
+                    var value = samples[split ? selectedChannel : channel] * current.Gain;
+                    var offset = i * format.BlockAlign + channel * bytes;
+                    AudioFrameHistory.WriteSample(transfer.AsSpan(offset, bytes), format.Bits,
+                        validBits, ieeeFloat, value);
+                    peak = Math.Max(peak, (float)Math.Min(Math.Abs(value), 1));
+                }
+            }
+
+            var anyContent = firstContent >= 0;
+            render.GetBuffer((uint)frames, out var output);
             try
             {
-                audioClient.Stop();
+                if (anyContent)
+                {
+                    Marshal.Copy(transfer, 0, output, frames * format.BlockAlign);
+                }
             }
-            catch
+            finally
             {
-                // Stop is best-effort during shutdown.
+                render.ReleaseBuffer((uint)frames,
+                    anyContent ? CoreAudio.BufferFlags.None : CoreAudio.BufferFlags.Silent);
             }
+
+            if (source.HasSample)
+            {
+                if (cursor.HasValue || anyContent)
+                {
+                    cursor = position + frames * step;
+                }
+                if (anyContent)
+                {
+                    map.Add(submitted + firstContent, contentFrames, position + firstContent * step, step, current.DelayMs);
+                }
+            }
+            submitted += frames;
+            WrittenFrames += contentFrames;
+            lastWriteTime = now;
+            consecutiveUnderruns = 0;
+            Volatile.Write(ref level, Math.Max(peak, level * 0.82f));
         }
 
-        public void Write(IntPtr sourceBuffer, uint frames, CoreAudio.BufferFlags flags, double sourceVolume)
+        private void ObserveClock(double now)
         {
-            audioClient.GetCurrentPadding(out var padding);
-            var available = bufferFrames > padding ? bufferFrames - padding : 0;
-            var framesToWrite = Math.Min(frames, available);
-            if (framesToWrite < frames)
-            {
-                DroppedFrames += frames - framesToWrite;
-            }
-
-            if (framesToWrite == 0)
+            if (clock is null || clockFrequency == 0 || now - lastClockQuery < 0.010)
             {
                 return;
             }
 
-            renderClient.GetBuffer(framesToWrite, out var targetBuffer);
-            var sourceSilent = (flags & CoreAudio.BufferFlags.Silent) != 0 || sourceVolume <= 0.001;
-            var releaseFlags = sourceSilent
-                ? CoreAudio.BufferFlags.Silent
-                : CoreAudio.BufferFlags.None;
-
-            try
+            lastClockQuery = now;
+            var result = clock.GetPosition(out var position, out var qpc);
+            if (result < 0)
             {
-                if (sourceSilent)
-                {
-                    lock (settingsLock)
-                    {
-                        delayBuffer?.Reset();
-                        level *= 0.82f;
-                    }
-
-                    WrittenFrames += framesToWrite;
-                    return;
-                }
-
-                var bytes = checked((int)(framesToWrite * blockAlign));
-                if (transfer.Length < bytes)
-                {
-                    transfer = new byte[bytes];
-                }
-
-                Marshal.Copy(sourceBuffer, transfer, 0, bytes);
-
-                lock (settingsLock)
-                {
-                    var effectiveGain = gain * sourceVolume;
-                    if (Math.Abs(effectiveGain - 1.0) > 0.001)
-                    {
-                        ApplyGain(transfer, bytes, effectiveGain, bits, validBits, formatTag, subFormat);
-                    }
-
-                    if (channelMode != ChannelMode.Stereo)
-                    {
-                        ApplyChannelMode(transfer, (int)framesToWrite, channels, bits, validBits, formatTag, subFormat, channelMode);
-                    }
-
-                    delayBuffer?.Process(transfer, bytes);
-                    level = SmoothLevel(level, CalculatePeak(transfer, bytes, bits, validBits, formatTag, subFormat));
-                }
-
-                Marshal.Copy(transfer, 0, targetBuffer, bytes);
-                WrittenFrames += framesToWrite;
+                Marshal.ThrowExceptionForHR(result);
             }
-            finally
+
+            var time = AudioClockModel.QpcSeconds(qpc);
+            if (result != 0 || position == 0 || time > now + 0.010 || now - time > 0.25)
             {
-                renderClient.ReleaseBuffer(framesToWrite, releaseFlags);
+                return;
             }
-        }
 
-        public void DecayLevel()
-        {
-            level *= 0.82f;
+            if (!HasClock(now))
+            {
+                clockModel.Reset();
+            }
+            clockModel.Observe(AudioClockModel.StreamFrames(position, clockFrequency, format.SampleRate), time);
         }
 
         public void Dispose()
         {
-            Stop();
-            ReleaseComObject(renderClient);
-            ReleaseComObject(audioClient);
-        }
-
-        private static void ApplyGain(byte[] data, int bytes, double gain, int bits, int validBits, ushort formatTag, Guid subFormat)
-        {
-            var isFloat = formatTag == 3 || subFormat == CoreAudio.IeeeFloatSubFormat;
-            var isPcm = formatTag == 1 || subFormat == CoreAudio.PcmSubFormat;
-
-            if (isFloat && bits == 32)
-            {
-                for (var i = 0; i < bytes; i += 4)
-                {
-                    var value = BitConverter.ToSingle(data, i);
-                    value = (float)Math.Clamp(value * gain, -1.0, 1.0);
-                    Buffer.BlockCopy(BitConverter.GetBytes(value), 0, data, i, 4);
-                }
-
-                return;
-            }
-
-            if (isPcm && bits == 16)
-            {
-                for (var i = 0; i < bytes; i += 2)
-                {
-                    var value = BitConverter.ToInt16(data, i);
-                    var scaled = (short)Math.Clamp((int)Math.Round(value * gain), short.MinValue, short.MaxValue);
-                    var raw = BitConverter.GetBytes(scaled);
-                    data[i] = raw[0];
-                    data[i + 1] = raw[1];
-                }
-
-                return;
-            }
-
-            if (isPcm && bits == 32 && validBits <= 24)
-            {
-                for (var i = 0; i < bytes; i += 4)
-                {
-                    var value = BitConverter.ToInt32(data, i) >> 8;
-                    var scaled = Math.Clamp((int)Math.Round(value * gain), -8_388_608, 8_388_607);
-                    Buffer.BlockCopy(BitConverter.GetBytes(scaled << 8), 0, data, i, 4);
-                }
-            }
-        }
-
-        private static void ApplyChannelMode(byte[] data, int frames, int channels, int bits, int validBits, ushort formatTag, Guid subFormat, ChannelMode mode)
-        {
-            if (channels < 2)
-            {
-                return;
-            }
-
-            var sourceChannel = mode == ChannelMode.RightToMono ? 1 : 0;
-            var isFloat = formatTag == 3 || subFormat == CoreAudio.IeeeFloatSubFormat;
-            var isPcm = formatTag == 1 || subFormat == CoreAudio.PcmSubFormat;
-            var bytesPerSample = bits / 8;
-
-            if (isFloat && bits == 32)
-            {
-                for (var frame = 0; frame < frames; frame++)
-                {
-                    var frameOffset = frame * channels * bytesPerSample;
-                    var sourceOffset = frameOffset + sourceChannel * bytesPerSample;
-                    var value = BitConverter.ToSingle(data, sourceOffset);
-                    var raw = BitConverter.GetBytes(value);
-                    for (var channel = 0; channel < channels; channel++)
-                    {
-                        Buffer.BlockCopy(raw, 0, data, frameOffset + channel * bytesPerSample, bytesPerSample);
-                    }
-                }
-
-                return;
-            }
-
-            if (isPcm && bits == 16)
-            {
-                for (var frame = 0; frame < frames; frame++)
-                {
-                    var frameOffset = frame * channels * bytesPerSample;
-                    var sourceOffset = frameOffset + sourceChannel * bytesPerSample;
-                    var value0 = data[sourceOffset];
-                    var value1 = data[sourceOffset + 1];
-                    for (var channel = 0; channel < channels; channel++)
-                    {
-                        var offset = frameOffset + channel * bytesPerSample;
-                        data[offset] = value0;
-                        data[offset + 1] = value1;
-                    }
-                }
-
-                return;
-            }
-
-            if (isPcm && (bits == 24 || bits == 32 && validBits <= 24))
-            {
-                for (var frame = 0; frame < frames; frame++)
-                {
-                    var frameOffset = frame * channels * bytesPerSample;
-                    var sourceOffset = frameOffset + sourceChannel * bytesPerSample;
-                    for (var channel = 0; channel < channels; channel++)
-                    {
-                        var offset = frameOffset + channel * bytesPerSample;
-                        Buffer.BlockCopy(data, sourceOffset, data, offset, bytesPerSample);
-                    }
-                }
-            }
+            StopClient(client);
+            CoreAudio.ReleaseComObject(clock);
+            CoreAudio.ReleaseComObject(render);
+            CoreAudio.ReleaseComObject(client);
         }
     }
 
-    private readonly CancellationTokenSource cancellation = new();
-    private readonly Task worker;
-    private readonly CoreAudio.IAudioClient captureAudioClient;
-    private readonly CoreAudio.IAudioCaptureClient captureClient;
-    private readonly CoreAudio.IAudioEndpointVolume sourceEndpointVolume;
-    private readonly RenderSink firstSink;
-    private readonly RenderSink secondSink;
-    private readonly RenderSink? thirdSink;
-    private readonly IntPtr format;
+    private volatile bool cancellationRequested;
+    private readonly Thread worker;
+    private CoreAudio.IAudioClient captureAudioClient = null!;
+    private CoreAudio.IAudioCaptureClient captureClient = null!;
+    private CoreAudio.IAudioEndpointVolume sourceEndpointVolume = null!;
+    private RenderSink firstSink = null!;
+    private RenderSink secondSink = null!;
+    private RenderSink? thirdSink;
+    private AudioFrameHistory history = null!;
+    private CaptureTimeline timeline = null!;
+    private bool ieeeFloat;
+    private byte[] captureTransfer = [];
     private AudioEndpointVolumeInfo sourceEndpointVolumeInfo = new(false, 1.0f);
-    private long lastSourceEndpointVolumeRead;
+    private double lastSourceVolumeRead;
+    private double lastPacketTime = double.NegativeInfinity;
+    private double lastDiagnosticTime;
+    private SyncSnapshot? sync;
+    private Exception? lastError;
+    private long lastProgress;
 
-    public WasapiMirrorEngine(
-        AudioDeviceInfo source,
-        AudioDeviceInfo firstTarget,
-        AudioDeviceInfo secondTarget,
-        AudioDeviceInfo? thirdTarget,
-        double firstGain,
-        double secondGain,
-        double thirdGain,
-        int firstDelayMs,
-        int secondDelayMs,
-        int thirdDelayMs,
-        bool splitLeftRight)
+    public WasapiMirrorEngine(AudioDeviceInfo source, AudioDeviceInfo firstTarget, AudioDeviceInfo secondTarget,
+        AudioDeviceInfo? thirdTarget, double firstGain, double secondGain, double thirdGain,
+        int firstDelayMs, int secondDelayMs, int thirdDelayMs, bool splitLeftRight)
     {
-        if (source.Id == firstTarget.Id ||
-            source.Id == secondTarget.Id ||
-            firstTarget.Id == secondTarget.Id ||
-            thirdTarget is not null && (
-                source.Id == thirdTarget.Id ||
-                firstTarget.Id == thirdTarget.Id ||
-                secondTarget.Id == thirdTarget.Id))
+        var ids = new[] { source.Id, firstTarget.Id, secondTarget.Id, thirdTarget?.Id };
+        if (ids.Distinct(StringComparer.OrdinalIgnoreCase).Count() != ids.Length)
         {
             throw new InvalidOperationException("Source and targets must be different devices.");
         }
@@ -381,79 +316,98 @@ internal sealed class WasapiMirrorEngine : IDisposable
         SecondTargetName = secondTarget.Name;
         ThirdTargetName = thirdTarget?.Name;
 
-        captureAudioClient = CoreAudio.ActivateAudioClient(source.Device);
-        sourceEndpointVolume = CoreAudio.ActivateEndpointVolume(source.Device);
-        captureAudioClient.GetMixFormat(out format);
-        Format = AudioFormatInfo.FromPointer(format);
-
-        var session = Guid.Empty;
-        var bufferDuration = CoreAudio.RefTimesPerSecond / 10;
-        captureAudioClient.Initialize(
-            CoreAudio.ShareMode.Shared,
-            CoreAudio.StreamFlags.Loopback,
-            bufferDuration,
-            0,
-            format,
-            ref session);
-
-        firstSink = new RenderSink(
-            firstTarget,
-            format,
-            bufferDuration,
-            Format.BlockAlign,
-            Format.SampleRate,
-            Format.Channels,
-            Format.Bits,
-            Format.ValidBits,
-            Format.FormatTag,
-            Format.SubFormat,
-            firstGain,
-            firstDelayMs,
-            splitLeftRight ? ChannelMode.LeftToMono : ChannelMode.Stereo);
-
-        secondSink = new RenderSink(
-            secondTarget,
-            format,
-            bufferDuration,
-            Format.BlockAlign,
-            Format.SampleRate,
-            Format.Channels,
-            Format.Bits,
-            Format.ValidBits,
-            Format.FormatTag,
-            Format.SubFormat,
-            secondGain,
-            secondDelayMs,
-            splitLeftRight ? ChannelMode.RightToMono : ChannelMode.Stereo);
-
-        if (thirdTarget is not null)
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        worker = new Thread(() => Run(ids, started, firstGain, secondGain, thirdGain,
+            firstDelayMs, secondDelayMs, thirdDelayMs, splitLeftRight))
         {
-            thirdSink = new RenderSink(
-                thirdTarget,
-                format,
-                bufferDuration,
-                Format.BlockAlign,
-                Format.SampleRate,
-                Format.Channels,
-                Format.Bits,
-                Format.ValidBits,
-                Format.FormatTag,
-                Format.SubFormat,
-                thirdGain,
-                thirdDelayMs,
-                ChannelMode.Stereo);
+            IsBackground = true,
+            Name = "AudioMirror WASAPI"
+        };
+        worker.SetApartmentState(ApartmentState.STA);
+        worker.Start();
+        started.Task.GetAwaiter().GetResult();
+    }
+
+    private void Run(string?[] ids, TaskCompletionSource started, double firstGain, double secondGain,
+        double thirdGain, int firstDelayMs, int secondDelayMs, int thirdDelayMs, bool splitLeftRight)
+    {
+        CoreAudio.IMMDeviceEnumerator? enumerator = null;
+        CoreAudio.IMMDevice? source = null;
+        CoreAudio.IMMDevice? firstTarget = null;
+        CoreAudio.IMMDevice? secondTarget = null;
+        CoreAudio.IMMDevice? thirdTarget = null;
+        IntPtr waveFormat = IntPtr.Zero;
+        try
+        {
+            enumerator = CoreAudio.CreateDeviceEnumerator();
+            enumerator.GetDevice(ids[0]!, out source);
+            enumerator.GetDevice(ids[1]!, out firstTarget);
+            enumerator.GetDevice(ids[2]!, out secondTarget);
+            if (ids[3] is { } thirdId)
+            {
+                enumerator.GetDevice(thirdId, out thirdTarget);
+            }
+
+            captureAudioClient = CoreAudio.ActivateAudioClient(source);
+            sourceEndpointVolume = CoreAudio.ActivateEndpointVolume(source);
+            captureAudioClient.GetMixFormat(out waveFormat);
+            Format = AudioFormatInfo.FromPointer(waveFormat);
+            ieeeFloat = IsFloat(Format);
+            var pcm = Format.FormatTag == 1 || Format.SubFormat == CoreAudio.PcmSubFormat;
+            if (!(ieeeFloat && Format.Bits == 32 || pcm && Format.Bits is 8 or 16 or 24 or 32) ||
+                Format.BlockAlign != Format.Channels * (Format.Bits / 8))
+            {
+                throw new NotSupportedException($"Unsupported loopback mix format: {Format.DisplayName}");
+            }
+
+            history = new AudioFrameHistory(Format.SampleRate * 3, Format.Channels);
+            timeline = new CaptureTimeline(Format.SampleRate);
+            var session = Guid.Empty;
+            captureAudioClient.Initialize(CoreAudio.ShareMode.Shared, CoreAudio.StreamFlags.Loopback,
+                CoreAudio.RefTimesPerSecond / 10, 0, waveFormat, ref session);
+            firstSink = new RenderSink(firstTarget, waveFormat, Format, firstGain, firstDelayMs,
+                splitLeftRight ? ChannelMode.LeftToMono : ChannelMode.Stereo);
+            secondSink = new RenderSink(secondTarget, waveFormat, Format, secondGain, secondDelayMs,
+                splitLeftRight ? ChannelMode.RightToMono : ChannelMode.Stereo);
+            if (thirdTarget is not null)
+            {
+                thirdSink = new RenderSink(thirdTarget, waveFormat, Format, thirdGain, thirdDelayMs, ChannelMode.Stereo);
+            }
+
+            var captureServiceId = CoreAudio.IAudioCaptureClientId;
+            captureAudioClient.GetService(ref captureServiceId, out var service);
+            captureClient = (CoreAudio.IAudioCaptureClient)service;
+            firstSink.Prefill();
+            secondSink.Prefill();
+            thirdSink?.Prefill();
+            firstSink.Start();
+            secondSink.Start();
+            thirdSink?.Start();
+            captureAudioClient.Start();
+            Volatile.Write(ref lastProgress, Stopwatch.GetTimestamp());
+            started.SetResult();
+            CaptureLoop();
         }
-
-        var captureServiceId = CoreAudio.IAudioCaptureClientId;
-        captureAudioClient.GetService(ref captureServiceId, out var service);
-        captureClient = (CoreAudio.IAudioCaptureClient)service;
-
-        firstSink.Start();
-        secondSink.Start();
-        thirdSink?.Start();
-        captureAudioClient.Start();
-
-        worker = Task.Run(CaptureLoop);
+        catch (Exception ex)
+        {
+            if (!started.TrySetException(ex))
+            {
+                Volatile.Write(ref lastError, ex);
+            }
+        }
+        finally
+        {
+            ReleaseAudio();
+            if (waveFormat != IntPtr.Zero)
+            {
+                CoreAudio.CoTaskMemFree(waveFormat);
+            }
+            CoreAudio.ReleaseComObject(thirdTarget);
+            CoreAudio.ReleaseComObject(secondTarget);
+            CoreAudio.ReleaseComObject(firstTarget);
+            CoreAudio.ReleaseComObject(source);
+            CoreAudio.ReleaseComObject(enumerator);
+        }
     }
 
     public string SourceName { get; }
@@ -463,7 +417,7 @@ internal sealed class WasapiMirrorEngine : IDisposable
     public string TargetNames => ThirdTargetName is null
         ? $"{FirstTargetName}, {SecondTargetName}"
         : $"{FirstTargetName}, {SecondTargetName}, {ThirdTargetName}";
-    public AudioFormatInfo Format { get; }
+    public AudioFormatInfo Format { get; private set; } = null!;
     public long Packets { get; private set; }
     public long CapturedFrames { get; private set; }
     public long FirstWrittenFrames => firstSink.WrittenFrames;
@@ -476,16 +430,14 @@ internal sealed class WasapiMirrorEngine : IDisposable
     public float FirstLevel => firstSink.Level;
     public float SecondLevel => secondSink.Level;
     public float ThirdLevel => thirdSink?.Level ?? 0;
-    public Exception? LastError { get; private set; }
+    public Exception? LastError => Volatile.Read(ref lastError);
+    public bool IsStalled => Stopwatch.GetElapsedTime(Volatile.Read(ref lastProgress)).TotalSeconds > 4;
+    public SyncSnapshot? Sync => Volatile.Read(ref sync);
+    public ushort? FirstJackLatency => firstSink.JackLatency;
+    public ushort? SecondJackLatency => secondSink.JackLatency;
 
-    public void UpdateSettings(
-        double firstGain,
-        double secondGain,
-        double thirdGain,
-        int firstDelayMs,
-        int secondDelayMs,
-        int thirdDelayMs,
-        bool splitLeftRight)
+    public void UpdateSettings(double firstGain, double secondGain, double thirdGain,
+        int firstDelayMs, int secondDelayMs, int thirdDelayMs, bool splitLeftRight)
     {
         firstSink.SetSettings(firstGain, firstDelayMs, splitLeftRight ? ChannelMode.LeftToMono : ChannelMode.Stereo);
         secondSink.SetSettings(secondGain, secondDelayMs, splitLeftRight ? ChannelMode.RightToMono : ChannelMode.Stereo);
@@ -494,57 +446,52 @@ internal sealed class WasapiMirrorEngine : IDisposable
 
     public void Dispose()
     {
-        cancellation.Cancel();
-        try
-        {
-            worker.Wait(TimeSpan.FromSeconds(2));
-        }
-        catch
-        {
-            // Shutdown should not throw into the UI.
-        }
-
-        try
-        {
-            captureAudioClient.Stop();
-        }
-        catch
-        {
-        }
-
-        firstSink.Dispose();
-        secondSink.Dispose();
-        thirdSink?.Dispose();
-        if (format != IntPtr.Zero)
-        {
-            CoreAudio.CoTaskMemFree(format);
-        }
-
-        ReleaseComObject(captureClient);
-        ReleaseComObject(captureAudioClient);
-        ReleaseComObject(sourceEndpointVolume);
-        cancellation.Dispose();
+        cancellationRequested = true;
+        // The worker still owns its COM services if a driver call delays shutdown.
+        worker.Join(TimeSpan.FromSeconds(2));
     }
 
-    private AudioEndpointVolumeInfo ReadSourceEndpointVolume()
+    private void ReleaseAudio()
     {
-        var now = Stopwatch.GetTimestamp();
-        var elapsedMs = (now - lastSourceEndpointVolumeRead) * 1000.0 / Stopwatch.Frequency;
-        if (elapsedMs < 50)
+        if (captureAudioClient is not null)
         {
-            return sourceEndpointVolumeInfo;
+            StopClient(captureAudioClient);
         }
+        firstSink?.Dispose();
+        secondSink?.Dispose();
+        thirdSink?.Dispose();
+        CoreAudio.ReleaseComObject(captureClient);
+        CoreAudio.ReleaseComObject(captureAudioClient);
+        CoreAudio.ReleaseComObject(sourceEndpointVolume);
+    }
 
-        lastSourceEndpointVolumeRead = now;
+    private static void StopClient(CoreAudio.IAudioClient client)
+    {
         try
         {
-            sourceEndpointVolume.GetMute(out var muted);
-            sourceEndpointVolume.GetMasterVolumeLevelScalar(out var volume);
-            sourceEndpointVolumeInfo = new AudioEndpointVolumeInfo(muted, volume);
+            client.Stop();
         }
-        catch
+        catch (Exception ex) when (ex is COMException or UnauthorizedAccessException)
         {
-            sourceEndpointVolumeInfo = new AudioEndpointVolumeInfo(false, 1.0f);
+            // The endpoint may have been unplugged.
+        }
+    }
+
+    private AudioEndpointVolumeInfo ReadSourceEndpointVolume(double now)
+    {
+        if (now - lastSourceVolumeRead >= 0.050)
+        {
+            lastSourceVolumeRead = now;
+            try
+            {
+                sourceEndpointVolume.GetMute(out var muted);
+                sourceEndpointVolume.GetMasterVolumeLevelScalar(out var volume);
+                sourceEndpointVolumeInfo = new AudioEndpointVolumeInfo(muted, volume);
+            }
+            catch (Exception ex) when (ex is COMException or UnauthorizedAccessException)
+            {
+                sourceEndpointVolumeInfo = new AudioEndpointVolumeInfo(false, 1.0f);
+            }
         }
 
         return sourceEndpointVolumeInfo;
@@ -552,130 +499,105 @@ internal sealed class WasapiMirrorEngine : IDisposable
 
     private void CaptureLoop()
     {
-        try
+        while (!cancellationRequested)
         {
-            while (!cancellation.IsCancellationRequested)
+            captureClient.GetNextPacketSize(out var packetFrames);
+            while (packetFrames != 0 && !cancellationRequested)
             {
-                captureClient.GetNextPacketSize(out var packetFrames);
-                if (packetFrames == 0)
+                captureClient.GetBuffer(out var buffer, out var frames, out var flags, out var device, out var qpc);
+                if (frames == 0)
                 {
-                    Thread.Sleep(3);
-                    continue;
+                    break;
                 }
 
-                while (packetFrames != 0 && !cancellation.IsCancellationRequested)
+                try
                 {
-                    captureClient.GetBuffer(out var sourceBuffer, out var frames, out var flags, out _, out _);
-                    try
-                    {
-                        Packets++;
-                        CapturedFrames += frames;
-                        var sourceVolume = ReadSourceEndpointVolume();
-                        var sourceLevelMultiplier = sourceVolume.IsSilent ? 0.0 : sourceVolume.Volume;
-                        SourceLevel = (flags & CoreAudio.BufferFlags.Silent) != 0 || sourceVolume.IsSilent
-                            ? SourceLevel * 0.82f
-                            : SmoothLevel(SourceLevel, CalculatePeak(sourceBuffer, (int)(frames * Format.BlockAlign), Format.Bits, Format.ValidBits, Format.FormatTag, Format.SubFormat) * (float)sourceLevelMultiplier);
-                        firstSink.Write(sourceBuffer, frames, flags, sourceLevelMultiplier);
-                        secondSink.Write(sourceBuffer, frames, flags, sourceLevelMultiplier);
-                        thirdSink?.Write(sourceBuffer, frames, flags, sourceLevelMultiplier);
-                    }
-                    finally
-                    {
-                        captureClient.ReleaseBuffer(frames);
-                    }
-
-                    captureClient.GetNextPacketSize(out packetFrames);
+                    var now = Now();
+                    var isTrusted = (flags & CoreAudio.BufferFlags.TimestampError) == 0;
+                    var discontinuity = (flags & CoreAudio.BufferFlags.DataDiscontinuity) != 0;
+                    var gap = timeline.Observe(history.End, (int)frames, device, qpc, now, isTrusted, discontinuity);
+                    history.AppendSilence(gap);
+                    StorePacket(buffer, (int)frames, flags, now);
+                    Packets++;
+                    CapturedFrames += frames;
+                    lastPacketTime = now;
+                }
+                finally
+                {
+                    captureClient.ReleaseBuffer(frames);
                 }
 
-                SourceLevel *= 0.96f;
-                firstSink.DecayLevel();
-                secondSink.DecayLevel();
-                thirdSink?.DecayLevel();
+                captureClient.GetNextPacketSize(out packetFrames);
             }
+
+            var sourceActive = Now() - lastPacketTime < 0.075;
+            if (!sourceActive)
+            {
+                SourceLevel *= 0.96f;
+            }
+            firstSink.Pump(history, timeline.Clock, sourceActive);
+            secondSink.Pump(history, timeline.Clock, sourceActive);
+            thirdSink?.Pump(history, timeline.Clock, sourceActive);
+            PublishDiagnostics(Now(), sourceActive);
+            Volatile.Write(ref lastProgress, Stopwatch.GetTimestamp());
+            Thread.Sleep(3);
         }
-        catch (Exception ex)
+    }
+
+    private void StorePacket(IntPtr buffer, int frames, CoreAudio.BufferFlags flags, double now)
+    {
+        var volume = ReadSourceEndpointVolume(now);
+        SourceLevel *= 0.82f;
+        if ((flags & CoreAudio.BufferFlags.Silent) != 0 || volume.IsSilent)
         {
-            LastError = ex;
+            history.AppendSilence(frames);
+            return;
         }
+
+        var bytes = frames * Format.BlockAlign;
+        if (captureTransfer.Length < bytes)
+        {
+            captureTransfer = new byte[bytes];
+        }
+        Marshal.Copy(buffer, captureTransfer, 0, bytes);
+        SourceLevel = Math.Max(SourceLevel, history.Append(captureTransfer, frames, Format.BlockAlign,
+            Format.Bits, ieeeFloat, volume.Volume));
     }
 
-    private static float SmoothLevel(float previous, float current)
+    private void PublishDiagnostics(double now, bool sourceActive)
     {
-        return Math.Max(current, previous * 0.82f);
-    }
-
-    private static void ReleaseComObject(object? instance)
-    {
-        if (instance is null || !Marshal.IsComObject(instance))
+        if (now - lastDiagnosticTime < 0.25)
         {
             return;
         }
 
-        try
+        lastDiagnosticTime = now;
+        var clock = timeline.Clock;
+        double? firstError = null;
+        double? secondError = null;
+        double? offset = null;
+        if (sourceActive && clock.HasSample)
         {
-            Marshal.FinalReleaseComObject(instance);
+            if (firstSink.TryGetPlayingFrame(now, out var first, out var firstDelay))
+            {
+                firstError = (PlaybackSync.SourcePosition(clock, now, firstDelay) - first) * 1000 / clock.Rate;
+            }
+            if (secondSink.TryGetPlayingFrame(now, out var second, out var secondDelay))
+            {
+                secondError = (PlaybackSync.SourcePosition(clock, now, secondDelay) - second) * 1000 / clock.Rate;
+            }
+            offset = secondError - firstError;
         }
-        catch
-        {
-            // COM cleanup is best-effort during audio shutdown.
-        }
+
+        var estimatedTiming = !timeline.HasRecentTimestamp(now) || !firstSink.HasClock(now) || !secondSink.HasClock(now);
+        Volatile.Write(ref sync, new SyncSnapshot(sourceActive, estimatedTiming, timeline.IsReliable(now),
+            firstSink.HasStableClock(now) && secondSink.HasStableClock(now), offset, firstError, secondError,
+            firstSink.Ppm, secondSink.Ppm, timeline.Gaps, timeline.BadTimestamps,
+            firstSink.Underruns + secondSink.Underruns + (thirdSink?.Underruns ?? 0)));
     }
 
-    private static float CalculatePeak(IntPtr data, int bytes, int bits, int validBits, ushort formatTag, Guid subFormat)
-    {
-        if (bytes <= 0)
-        {
-            return 0f;
-        }
+    private static bool IsFloat(AudioFormatInfo format) =>
+        format.FormatTag == 3 || format.SubFormat == CoreAudio.IeeeFloatSubFormat;
 
-        var buffer = new byte[bytes];
-        Marshal.Copy(data, buffer, 0, bytes);
-        return CalculatePeak(buffer, bytes, bits, validBits, formatTag, subFormat);
-    }
-
-    private static float CalculatePeak(byte[] data, int bytes, int bits, int validBits, ushort formatTag, Guid subFormat)
-    {
-        var isFloat = formatTag == 3 || subFormat == CoreAudio.IeeeFloatSubFormat;
-        var isPcm = formatTag == 1 || subFormat == CoreAudio.PcmSubFormat;
-        var peak = 0f;
-
-        if (isFloat && bits == 32)
-        {
-            for (var i = 0; i + 3 < bytes; i += 4)
-            {
-                peak = Math.Max(peak, Math.Abs(BitConverter.ToSingle(data, i)));
-            }
-        }
-        else if (isPcm && bits == 16)
-        {
-            for (var i = 0; i + 1 < bytes; i += 2)
-            {
-                peak = Math.Max(peak, Math.Abs(BitConverter.ToInt16(data, i) / (float)short.MaxValue));
-            }
-        }
-        else if (isPcm && bits == 24)
-        {
-            for (var i = 0; i + 2 < bytes; i += 3)
-            {
-                var value = data[i] | (data[i + 1] << 8) | (data[i + 2] << 16);
-                if ((value & 0x800000) != 0)
-                {
-                    value |= unchecked((int)0xFF000000);
-                }
-
-                peak = Math.Max(peak, Math.Abs(value / 8_388_607f));
-            }
-        }
-        else if (isPcm && bits == 32 && validBits <= 24)
-        {
-            for (var i = 0; i + 3 < bytes; i += 4)
-            {
-                var value = BitConverter.ToInt32(data, i) >> 8;
-                peak = Math.Max(peak, Math.Abs(value / 8_388_607f));
-            }
-        }
-
-        return Math.Clamp(peak, 0f, 1f);
-    }
-
+    private static double Now() => Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
 }

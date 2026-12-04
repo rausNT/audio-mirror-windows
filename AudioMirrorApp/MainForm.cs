@@ -92,9 +92,6 @@ internal sealed class MainForm : Form
     private bool restartAfterDeviceRefresh;
     private int pendingDeviceRefreshTicks;
     private string deviceRefreshReasonKey = "DeviceChange";
-    private long lastWatchdogCapturedFrames;
-    private long lastWatchdogWrittenFrames;
-    private int stalledWatchdogTicks;
     private IReadOnlyList<AudioDeviceInfo> devices = [];
     private WasapiMirrorEngine? engine;
 
@@ -377,7 +374,7 @@ internal sealed class MainForm : Form
         };
         statusTitleLabel.Font = FluentTheme.Font(11.5f, FontStyle.Bold);
         statusLabel.BorderStyle = BorderStyle.None;
-        statusLabel.Height = 112;
+        statusLabel.Height = 200;
         statusLabel.Padding = new Padding(0, 6, 0, 0);
         statusContent.Controls.Add(statusTitleLabel, 0, 0);
         statusContent.Controls.Add(statusLabel, 0, 1);
@@ -1032,7 +1029,6 @@ internal sealed class MainForm : Form
             statsTimer.Start();
             meterTimer.Start();
             watchdogTimer.Start();
-            ResetWatchdog();
             UpdateFormatWarning();
             UpdateStatus();
             UpdateCommandState();
@@ -1173,7 +1169,7 @@ internal sealed class MainForm : Form
         var hasDroppedFrames = engine.FirstDroppedFrames > 0 ||
             engine.SecondDroppedFrames > 0 ||
             engine.ThirdDroppedFrames > 0;
-        var noSourceAudio = engine.CapturedFrames == 0;
+        var noSourceAudio = engine.Sync?.SourceActive != true;
         var summary = noSourceAudio
             ? AppText.T("StatusNoSourceAudio")
             : hasDroppedFrames
@@ -1192,10 +1188,52 @@ internal sealed class MainForm : Form
             AppText.F("RunningTargetsLine", engine.SourceName, engine.TargetNames) + Environment.NewLine +
             AppText.F("FormatLine", engine.Format.SampleRate, engine.Format.Channels, engine.Format.Bits, splitLeftRightBox.Checked ? AppText.T("ModeSplit") : AppText.T("ModeStereo")) + Environment.NewLine +
             AppText.F("PacketsLine", engine.Packets, engine.CapturedFrames, engine.FirstWrittenFrames, engine.FirstDroppedFrames, engine.SecondWrittenFrames, engine.SecondDroppedFrames) +
-            thirdStats +
+            thirdStats + Environment.NewLine +
+            SyncStatus(engine) +
             error +
             (noSourceAudio ? $"{Environment.NewLine}{AppText.T("NoAudioReachingSource")}" : "");
         UpdateMeters();
+    }
+
+    private static string SyncStatus(WasapiMirrorEngine engine)
+    {
+        var sync = engine.Sync;
+        if (sync is null)
+        {
+            return AppText.T("AutoSyncAcquiring");
+        }
+
+        string state;
+        if (!sync.SourceActive)
+        {
+            state = AppText.T("AutoSyncIdle");
+        }
+        else if (sync.EstimatedTiming)
+        {
+            state = AppText.T("AutoSyncEstimated");
+        }
+        else if (!sync.SourceClockReliable || !sync.OutputClocksReliable)
+        {
+            state = AppText.T("AutoSyncAcquiring");
+        }
+        else if (sync.PairOffsetMs is not { } pair ||
+            sync.FirstErrorMs is not { } first || sync.SecondErrorMs is not { } second ||
+            Math.Abs(pair) > 3 || Math.Abs(first) > 3 || Math.Abs(second) > 3)
+        {
+            state = AppText.T("AutoSyncAligning");
+        }
+        else
+        {
+            state = AppText.T("AutoSyncTracking");
+        }
+
+        static string Number(double? value) => value?.ToString("+0.0;-0.0;0.0") ?? "—";
+        return state + Environment.NewLine +
+            AppText.F("AutoSyncPhase", Number(sync.PairOffsetMs), Number(sync.FirstErrorMs),
+                Number(sync.SecondErrorMs), Number(sync.FirstPpm), Number(sync.SecondPpm)) +
+            Environment.NewLine +
+            AppText.F("AutoSyncHealth", sync.CaptureGaps, sync.BadTimestamps, sync.Underruns,
+                engine.FirstJackLatency?.ToString() ?? "—", engine.SecondJackLatency?.ToString() ?? "—");
     }
 
     private void UpdateMeters()
@@ -1255,7 +1293,6 @@ internal sealed class MainForm : Form
     {
         if (engine is null || !autoRestartBox.Checked || restarting)
         {
-            ResetWatchdog();
             return;
         }
 
@@ -1265,36 +1302,10 @@ internal sealed class MainForm : Form
             return;
         }
 
-        var captured = engine.CapturedFrames;
-        var written = engine.FirstWrittenFrames + engine.SecondWrittenFrames + engine.ThirdWrittenFrames;
-        var moved = captured != lastWatchdogCapturedFrames || written != lastWatchdogWrittenFrames;
-        lastWatchdogCapturedFrames = captured;
-        lastWatchdogWrittenFrames = written;
-
-        if (captured == 0 && written == 0)
-        {
-            stalledWatchdogTicks = 0;
-            return;
-        }
-
-        if (moved)
-        {
-            stalledWatchdogTicks = 0;
-            return;
-        }
-
-        stalledWatchdogTicks++;
-        if (stalledWatchdogTicks >= 4)
+        if (engine.IsStalled)
         {
             RestartMirror("StreamStalled");
         }
-    }
-
-    private void ResetWatchdog()
-    {
-        lastWatchdogCapturedFrames = engine?.CapturedFrames ?? 0;
-        lastWatchdogWrittenFrames = engine is null ? 0 : engine.FirstWrittenFrames + engine.SecondWrittenFrames + engine.ThirdWrittenFrames;
-        stalledWatchdogTicks = 0;
     }
 
     private void SystemEventsPowerModeChanged(object sender, Microsoft.Win32.PowerModeChangedEventArgs e)
@@ -1475,7 +1486,6 @@ internal sealed class MainForm : Form
         finally
         {
             restarting = false;
-            ResetWatchdog();
         }
     }
 

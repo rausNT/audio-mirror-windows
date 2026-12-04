@@ -134,6 +134,16 @@ internal static class CoreAudio
     }
 
     [ComImport]
+    [Guid("CD63314F-3FBA-4a1b-812C-EF96358728E7")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IAudioClock
+    {
+        void GetFrequency(out ulong frequency);
+        [PreserveSig] int GetPosition(out ulong position, out ulong qpcPosition);
+        void GetCharacteristics(out uint characteristics);
+    }
+
+    [ComImport]
     [Guid("F294ACFC-3146-4483-A7BF-ADDCA7C260E2")]
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     public interface IAudioRenderClient
@@ -327,7 +337,7 @@ internal static class CoreAudio
         }
     }
 
-    private static IMMDeviceEnumerator CreateDeviceEnumerator()
+    public static IMMDeviceEnumerator CreateDeviceEnumerator()
     {
         var type = Type.GetTypeFromCLSID(MMDeviceEnumeratorId, throwOnError: true)
             ?? throw new InvalidOperationException("MMDeviceEnumerator COM class was not found.");
