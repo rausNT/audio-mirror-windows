@@ -73,7 +73,9 @@ var tests = new (string Name, Action Run)[]
     ("PCM and float conversion preserve silence, sign and headroom before gain", SampleFormats),
     ("WASAPI positions and QPC normalize onto one timeline", ClockUnits),
     ("Capture recovers after bad timestamps, discontinuity and packetless idle", CaptureGaps),
+    ("Repeated driver discontinuity flags preserve a continuous source clock", RepeatedDriverFlags),
     ("Playback mapping relates submitted frames to the same content", Map),
+    ("Tenths of a millisecond survive settings and playback calculations", FractionalDelay),
     ("Three independent clocks converge and maintain distinct manual offsets", SimulatedDrift),
     ("SDK HDMI/DP sink info layout", JackLayout)
 };
@@ -180,6 +182,30 @@ static void CaptureGaps()
         "Loopback timestamps can legitimately precede source presentation by a buffer lead");
 }
 
+static void RepeatedDriverFlags()
+{
+    var timeline = new CaptureTimeline(48_000);
+    const ulong deviceStart = 90_278_880;
+    const ulong qpcStart = 56_098_746_538;
+    for (var n = 0; n < 180; n++)
+    {
+        var index = n * 480;
+        var qpc = qpcStart + (ulong)n * 100_000;
+        var now = AudioClockModel.QpcSeconds(qpc) - 0.065;
+        Check(timeline.Observe(index, 480, deviceStart + (ulong)index, qpc, now,
+            timestampValid: true, discontinuity: true) == 0, "Contiguous data requires no inserted silence");
+    }
+
+    var time = AudioClockModel.QpcSeconds(qpcStart) + 1.79;
+    Check(timeline.IsReliable(time) && timeline.Gaps == 0 && timeline.DiscontinuityFlags == 180,
+        "Flags remain visible without resetting a consistent source timeline");
+    var nextQpc = qpcStart + 180 * 100_000 + 400_000;
+    var nowWithGap = AudioClockModel.QpcSeconds(nextQpc) - 0.065;
+    Check(timeline.Observe(86_400, 480, deviceStart + 86_400, nextQpc, nowWithGap,
+        timestampValid: true, discontinuity: true) == 1920, "A genuine timestamp jump still inserts missing frames");
+    Check(timeline.Gaps == 1, "The confirmed gap is counted separately");
+}
+
 static void Map()
 {
     var first = new PlaybackMap();
@@ -193,6 +219,27 @@ static void Map()
     Check(!first.TryGet(280, out _, out _), "No estimate for unmapped silence");
     first.Clear();
     Check(!first.TryGet(250, out _, out _), "New epoch cannot read old mappings");
+}
+
+static void FractionalDelay()
+{
+    var old = System.Text.Json.JsonSerializer.Deserialize<AppSettings>("{\"FirstDelayMs\":65}")!;
+    Check(old.FirstDelayMs == 65m, "Settings with integer offsets still load");
+    old.FirstDelayMs = 0.8m;
+    var restored = System.Text.Json.JsonSerializer.Deserialize<AppSettings>(
+        System.Text.Json.JsonSerializer.Serialize(old))!;
+    Check(restored.FirstDelayMs == 0.8m, "Fractional offset survives saving and loading");
+
+    var clock = new AudioClockModel(48_000);
+    clock.Observe(0, 1000);
+    var baseline = PlaybackSync.SourcePosition(clock, 1001, 0);
+    var shifted = PlaybackSync.SourcePosition(clock, 1001, (double)restored.FirstDelayMs);
+    Near(baseline - shifted, 38.4, 1e-8);
+    var map = new PlaybackMap();
+    map.Add(100, 50, shifted, 1, (double)restored.FirstDelayMs);
+    Check(map.TryGet(110, out var actual, out var delay), "Mapped position exists");
+    Near(actual, shifted + 10, 1e-8);
+    Near(delay, 0.8, 1e-8);
 }
 
 static void SimulatedDrift()

@@ -83,7 +83,7 @@ internal static class PlaybackSync
 {
     public const double BufferSeconds = 0.100;
 
-    public static double SourcePosition(AudioClockModel source, double playbackTime, int manualDelayMs) =>
+    public static double SourcePosition(AudioClockModel source, double playbackTime, double manualDelayMs) =>
         source.FrameAt(playbackTime - BufferSeconds - manualDelayMs / 1000.0);
 
     public static double ReadStep(double errorFrames, double sourceRate, double outputRate)
@@ -214,18 +214,18 @@ internal sealed class PlaybackMap
     private int next;
     private int count;
 
-    private readonly record struct Segment(long Start, long End, double Source, double Step, int DelayMs);
+    private readonly record struct Segment(long Start, long End, double Source, double Step, double DelayMs);
 
     public void Clear() => count = next = 0;
 
-    public void Add(long start, int frames, double source, double step, int delayMs)
+    public void Add(long start, int frames, double source, double step, double delayMs)
     {
         segments[next] = new Segment(start, start + frames, source, step, delayMs);
         next = (next + 1) % segments.Length;
         count = Math.Min(count + 1, segments.Length);
     }
 
-    public bool TryGet(double outputFrame, out double sourceFrame, out int delayMs)
+    public bool TryGet(double outputFrame, out double sourceFrame, out double delayMs)
     {
         for (var i = 1; i <= count; i++)
         {
@@ -257,6 +257,7 @@ internal sealed class CaptureTimeline(int sampleRate)
 
     public AudioClockModel Clock { get; } = new(sampleRate);
     public long Gaps { get; private set; }
+    public long DiscontinuityFlags { get; private set; }
     public long BadTimestamps { get; private set; }
 
     public bool HasRecentTimestamp(double now) => now - lastTrustedTime < 0.25;
@@ -272,7 +273,17 @@ internal sealed class CaptureTimeline(int sampleRate)
         var idleGap = Clock.HasSample && now - lastPacketTime > 0.075;
         lastPacketTime = now;
         var deviceGap = timestampValid && expectedDeviceFrame.HasValue && deviceFrame != expectedDeviceFrame;
-        var newEpoch = !Clock.HasSample || idleGap || discontinuity || deviceGap ||
+        if (discontinuity)
+        {
+            DiscontinuityFlags++;
+        }
+
+        // Some loopback drivers repeatedly flag contiguous packets. Keep the clock fit
+        // when both the packet's device position and its QPC timestamp remain consistent.
+        var missingTime = timestampValid && Clock.HasSample &&
+            Math.Abs(Clock.FrameAt(time) - nextFrame) > sampleRate * 0.020;
+        var flaggedGap = discontinuity && (!timestampValid || missingTime);
+        var newEpoch = !Clock.HasSample || idleGap || flaggedGap || deviceGap ||
             timestampValid && now - lastTrustedTime > 0.25;
         var gap = 0L;
 
@@ -292,7 +303,7 @@ internal sealed class CaptureTimeline(int sampleRate)
                     gap = (long)Math.Round(missing);
                 }
 
-                if (idleGap || discontinuity || deviceGap || gap != 0)
+                if (idleGap || flaggedGap || deviceGap || gap != 0)
                 {
                     Gaps++;
                 }

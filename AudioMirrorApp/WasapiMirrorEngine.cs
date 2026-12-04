@@ -10,11 +10,11 @@ internal sealed class WasapiMirrorEngine : IDisposable
     internal sealed record SyncSnapshot(
         bool SourceActive, bool EstimatedTiming, bool SourceClockReliable, bool OutputClocksReliable,
         double? PairOffsetMs, double? FirstErrorMs, double? SecondErrorMs,
-        double FirstPpm, double SecondPpm, long CaptureGaps, long BadTimestamps, long Underruns);
+        double FirstPpm, double SecondPpm, long CaptureGaps, long DiscontinuityFlags, long BadTimestamps, long Underruns);
 
     private sealed class RenderSink : IDisposable
     {
-        private sealed record Settings(double Gain, int DelayMs, ChannelMode Mode);
+        private sealed record Settings(double Gain, double DelayMs, ChannelMode Mode);
 
         private readonly CoreAudio.IAudioClient client;
         private readonly CoreAudio.IAudioRenderClient render;
@@ -36,7 +36,7 @@ internal sealed class WasapiMirrorEngine : IDisposable
         private float level;
 
         public RenderSink(CoreAudio.IMMDevice device, IntPtr waveFormat, AudioFormatInfo format,
-            double gain, int delayMs, ChannelMode mode)
+            double gain, double delayMs, ChannelMode mode)
         {
             this.format = format;
             ieeeFloat = IsFloat(format);
@@ -87,19 +87,22 @@ internal sealed class WasapiMirrorEngine : IDisposable
         public float Level => Volatile.Read(ref level);
         public double Ppm { get; private set; }
 
-        private static Settings ValidateSettings(double gain, int delayMs, ChannelMode mode)
+        private static Settings ValidateSettings(double gain, double delayMs, ChannelMode mode)
         {
             if (!double.IsFinite(gain) || gain <= 0 || gain > 8)
             {
                 throw new ArgumentOutOfRangeException(nameof(gain), "Gain must be from 0.01 to 8.");
             }
 
-            ArgumentOutOfRangeException.ThrowIfNegative(delayMs);
-            ArgumentOutOfRangeException.ThrowIfGreaterThan(delayMs, 2000);
+            if (!double.IsFinite(delayMs) || delayMs is < 0 or > 2000)
+            {
+                throw new ArgumentOutOfRangeException(nameof(delayMs), "Delay must be from 0 to 2000 ms.");
+            }
+
             return new Settings(gain, delayMs, mode);
         }
 
-        public void SetSettings(double gain, int delayMs, ChannelMode mode) =>
+        public void SetSettings(double gain, double delayMs, ChannelMode mode) =>
             Volatile.Write(ref settings, ValidateSettings(gain, delayMs, mode));
 
         public void Prefill()
@@ -120,7 +123,7 @@ internal sealed class WasapiMirrorEngine : IDisposable
 
         public bool HasStableClock(double now) => HasClock(now) && clockModel.HasRate;
 
-        public bool TryGetPlayingFrame(double now, out double sourceFrame, out int delayMs)
+        public bool TryGetPlayingFrame(double now, out double sourceFrame, out double delayMs)
         {
             sourceFrame = 0;
             delayMs = 0;
@@ -303,7 +306,7 @@ internal sealed class WasapiMirrorEngine : IDisposable
 
     public WasapiMirrorEngine(AudioDeviceInfo source, AudioDeviceInfo firstTarget, AudioDeviceInfo secondTarget,
         AudioDeviceInfo? thirdTarget, double firstGain, double secondGain, double thirdGain,
-        int firstDelayMs, int secondDelayMs, int thirdDelayMs, bool splitLeftRight)
+        double firstDelayMs, double secondDelayMs, double thirdDelayMs, bool splitLeftRight)
     {
         var ids = new[] { source.Id, firstTarget.Id, secondTarget.Id, thirdTarget?.Id };
         if (ids.Distinct(StringComparer.OrdinalIgnoreCase).Count() != ids.Length)
@@ -329,7 +332,7 @@ internal sealed class WasapiMirrorEngine : IDisposable
     }
 
     private void Run(string?[] ids, TaskCompletionSource started, double firstGain, double secondGain,
-        double thirdGain, int firstDelayMs, int secondDelayMs, int thirdDelayMs, bool splitLeftRight)
+        double thirdGain, double firstDelayMs, double secondDelayMs, double thirdDelayMs, bool splitLeftRight)
     {
         CoreAudio.IMMDeviceEnumerator? enumerator = null;
         CoreAudio.IMMDevice? source = null;
@@ -437,7 +440,7 @@ internal sealed class WasapiMirrorEngine : IDisposable
     public ushort? SecondJackLatency => secondSink.JackLatency;
 
     public void UpdateSettings(double firstGain, double secondGain, double thirdGain,
-        int firstDelayMs, int secondDelayMs, int thirdDelayMs, bool splitLeftRight)
+        double firstDelayMs, double secondDelayMs, double thirdDelayMs, bool splitLeftRight)
     {
         firstSink.SetSettings(firstGain, firstDelayMs, splitLeftRight ? ChannelMode.LeftToMono : ChannelMode.Stereo);
         secondSink.SetSettings(secondGain, secondDelayMs, splitLeftRight ? ChannelMode.RightToMono : ChannelMode.Stereo);
@@ -592,7 +595,7 @@ internal sealed class WasapiMirrorEngine : IDisposable
         var estimatedTiming = !timeline.HasRecentTimestamp(now) || !firstSink.HasClock(now) || !secondSink.HasClock(now);
         Volatile.Write(ref sync, new SyncSnapshot(sourceActive, estimatedTiming, timeline.IsReliable(now),
             firstSink.HasStableClock(now) && secondSink.HasStableClock(now), offset, firstError, secondError,
-            firstSink.Ppm, secondSink.Ppm, timeline.Gaps, timeline.BadTimestamps,
+            firstSink.Ppm, secondSink.Ppm, timeline.Gaps, timeline.DiscontinuityFlags, timeline.BadTimestamps,
             firstSink.Underruns + secondSink.Underruns + (thirdSink?.Underruns ?? 0)));
     }
 

@@ -92,7 +92,7 @@ Then press `Start`.
   - `1.0` means unchanged.
   - `2.0` is louder.
   - Values that are too high can distort.
-- `Delay ms`: delay added to each target.
+- `Delay ms`: manual offset added to each target on top of automatic alignment, in steps of 0.1 ms.
   - Try values like `0`, `60`, `75`, `90`, `105`, `120`.
   - If echo gets worse, put the delay on the other target.
 - `Split L/R`: sends the source left channel to `Target 1` as dual-mono and

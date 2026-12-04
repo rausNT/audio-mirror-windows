@@ -17,9 +17,9 @@ internal sealed class AppSettings
     public double FirstGain { get; set; } = 1.0;
     public double SecondGain { get; set; } = 1.0;
     public double ThirdGain { get; set; } = 1.0;
-    public int FirstDelayMs { get; set; } = 0;
-    public int SecondDelayMs { get; set; } = 0;
-    public int ThirdDelayMs { get; set; } = 0;
+    public decimal FirstDelayMs { get; set; } = 0;
+    public decimal SecondDelayMs { get; set; } = 0;
+    public decimal ThirdDelayMs { get; set; } = 0;
     public bool ThirdTargetEnabled { get; set; } = false;
     public bool SplitLeftRight { get; set; } = false;
     public bool AutoRestart { get; set; } = true;

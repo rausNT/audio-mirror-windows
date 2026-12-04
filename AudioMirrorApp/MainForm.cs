@@ -23,9 +23,9 @@ internal sealed class MainForm : Form
     private readonly NumericUpDown firstGainBox = new() { DecimalPlaces = 2, Increment = 0.25M, Minimum = 0.01M, Maximum = 8M, Width = 90 };
     private readonly NumericUpDown secondGainBox = new() { DecimalPlaces = 2, Increment = 0.25M, Minimum = 0.01M, Maximum = 8M, Width = 90 };
     private readonly NumericUpDown thirdGainBox = new() { DecimalPlaces = 2, Increment = 0.25M, Minimum = 0.01M, Maximum = 8M, Width = 90 };
-    private readonly NumericUpDown firstDelayBox = new() { Minimum = 0, Maximum = 2000, Increment = 5, Width = 90 };
-    private readonly NumericUpDown secondDelayBox = new() { Minimum = 0, Maximum = 2000, Increment = 5, Width = 90 };
-    private readonly NumericUpDown thirdDelayBox = new() { Minimum = 0, Maximum = 2000, Increment = 5, Width = 90 };
+    private readonly NumericUpDown firstDelayBox = new() { Minimum = 0, Maximum = 2000, DecimalPlaces = 1, Increment = 0.1M, Width = 90 };
+    private readonly NumericUpDown secondDelayBox = new() { Minimum = 0, Maximum = 2000, DecimalPlaces = 1, Increment = 0.1M, Width = 90 };
+    private readonly NumericUpDown thirdDelayBox = new() { Minimum = 0, Maximum = 2000, DecimalPlaces = 1, Increment = 0.1M, Width = 90 };
     private readonly Button refreshButton = new() { Text = "Refresh" };
     private readonly Button startButton = new() { Text = "Start" };
     private readonly Button stopButton = new() { Text = "Stop", Enabled = false };
@@ -1019,9 +1019,9 @@ internal sealed class MainForm : Form
                 (double)firstGainBox.Value,
                 (double)secondGainBox.Value,
                 (double)thirdGainBox.Value,
-                (int)firstDelayBox.Value,
-                (int)secondDelayBox.Value,
-                (int)thirdDelayBox.Value,
+                (double)firstDelayBox.Value,
+                (double)secondDelayBox.Value,
+                (double)thirdDelayBox.Value,
                 splitLeftRightBox.Checked);
 
             startButton.Enabled = false;
@@ -1079,9 +1079,9 @@ internal sealed class MainForm : Form
             (double)firstGainBox.Value,
             (double)secondGainBox.Value,
             (double)thirdGainBox.Value,
-            (int)firstDelayBox.Value,
-            (int)secondDelayBox.Value,
-            (int)thirdDelayBox.Value,
+            (double)firstDelayBox.Value,
+            (double)secondDelayBox.Value,
+            (double)thirdDelayBox.Value,
             splitLeftRightBox.Checked);
     }
 
@@ -1112,9 +1112,9 @@ internal sealed class MainForm : Form
             FirstGain = (double)firstGainBox.Value,
             SecondGain = (double)secondGainBox.Value,
             ThirdGain = (double)thirdGainBox.Value,
-            FirstDelayMs = (int)firstDelayBox.Value,
-            SecondDelayMs = (int)secondDelayBox.Value,
-            ThirdDelayMs = (int)thirdDelayBox.Value,
+            FirstDelayMs = firstDelayBox.Value,
+            SecondDelayMs = secondDelayBox.Value,
+            ThirdDelayMs = thirdDelayBox.Value,
             ThirdTargetEnabled = thirdTargetEnabledBox.Checked,
             SplitLeftRight = splitLeftRightBox.Checked,
             AutoRestart = autoRestartBox.Checked,
@@ -1232,7 +1232,8 @@ internal sealed class MainForm : Form
             AppText.F("AutoSyncPhase", Number(sync.PairOffsetMs), Number(sync.FirstErrorMs),
                 Number(sync.SecondErrorMs), Number(sync.FirstPpm), Number(sync.SecondPpm)) +
             Environment.NewLine +
-            AppText.F("AutoSyncHealth", sync.CaptureGaps, sync.BadTimestamps, sync.Underruns,
+            AppText.F("AutoSyncHealth", sync.CaptureGaps, sync.DiscontinuityFlags, sync.BadTimestamps,
+                sync.Underruns,
                 engine.FirstJackLatency?.ToString() ?? "—", engine.SecondJackLatency?.ToString() ?? "—");
     }
 
