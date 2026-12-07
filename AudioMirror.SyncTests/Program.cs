@@ -78,6 +78,7 @@ var tests = new (string Name, Action Run)[]
     ("Tenths of a millisecond survive settings and playback calculations", FractionalDelay),
     ("Three independent clocks converge and maintain distinct manual offsets", SimulatedDrift),
     ("Live timing history keeps signed values and breaks on unreliable clocks and restarts", TimingHistory),
+    ("Listening test pans left to right and ends with four equal-channel pulses", ListeningTest),
     ("SDK HDMI/DP sink info layout", JackLayout)
 };
 
@@ -320,6 +321,22 @@ static void TimingHistory()
     Check(history.Current is null, "A stale snapshot cannot be shown as live");
     history.Observe(163, null, newStream: false);
     Check(!history.Points.Any() && history.AxisLimit() == 1, "Points expire outside the 60-second window");
+}
+
+static void ListeningTest()
+{
+    var left = SyncTestSignal.SampleAt(0.201);
+    var right = SyncTestSignal.SampleAt(3.301);
+    Check(Math.Abs(left.Left) > 0.01 && Math.Abs(left.Right) < 1e-8, "The signal starts on the left");
+    Check(Math.Abs(right.Right) > 0.01 && Math.Abs(right.Left) < 1e-8, "The sweep ends on the right");
+    for (var start = 4; start < 8; start++)
+    {
+        var pulse = SyncTestSignal.SampleAt(start + 0.113);
+        Check(Math.Abs(pulse.Left) > 0.01 && pulse.Left == pulse.Right, "Pulses must be identical across channels");
+        Check(SyncTestSignal.SampleAt(start + 0.5) == (0, 0), "Pulses must stay separate");
+    }
+
+    Check(SyncTestSignal.SampleAt(8) == (0, 0), "Playback ends in silence");
 }
 
 static void JackLayout()

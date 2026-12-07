@@ -38,6 +38,19 @@ internal sealed class TestTonePlayer : IDisposable
                     0,
                     formatPointer,
                     ref session);
+                audioClient.GetBufferSize(out bufferFrames);
+                buffer = new byte[bufferFrames * format.BlockAlign];
+
+                var renderId = CoreAudio.IAudioRenderClientId;
+                audioClient.GetService(ref renderId, out var service);
+                renderClient = (CoreAudio.IAudioRenderClient)service;
+                audioClient.Start();
+            }
+            catch
+            {
+                CoreAudio.ReleaseComObject(renderClient);
+                CoreAudio.ReleaseComObject(audioClient);
+                throw;
             }
             finally
             {
@@ -46,14 +59,6 @@ internal sealed class TestTonePlayer : IDisposable
                     CoreAudio.CoTaskMemFree(formatPointer);
                 }
             }
-
-            audioClient.GetBufferSize(out bufferFrames);
-            buffer = new byte[bufferFrames * format.BlockAlign];
-
-            var renderId = CoreAudio.IAudioRenderClientId;
-            audioClient.GetService(ref renderId, out var service);
-            renderClient = (CoreAudio.IAudioRenderClient)service;
-            audioClient.Start();
         }
 
         public void Stop()
@@ -65,6 +70,65 @@ internal sealed class TestTonePlayer : IDisposable
             catch
             {
             }
+        }
+
+        public async Task PlaySyncSignalAsync(CancellationToken cancellation)
+        {
+            var ieeeFloat = format.FormatTag == 3 || format.SubFormat == CoreAudio.IeeeFloatSubFormat;
+            var pcm = format.FormatTag == 1 || format.SubFormat == CoreAudio.PcmSubFormat;
+            var bytes = format.Bits / 8;
+            if (format.Channels < 2 || !(ieeeFloat && format.Bits == 32 || pcm && format.Bits is 8 or 16 or 24 or 32) ||
+                format.BlockAlign != format.Channels * bytes)
+            {
+                throw new NotSupportedException(format.DisplayName);
+            }
+
+            var validBits = format.ValidBits is > 0 && format.ValidBits <= format.Bits ? format.ValidBits : format.Bits;
+            var total = SyncTestSignal.DurationSeconds * format.SampleRate;
+            var position = 0;
+            var timeout = System.Diagnostics.Stopwatch.StartNew();
+            while (true)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                audioClient.GetCurrentPadding(out var padding);
+                if (position == total && padding == 0)
+                {
+                    return;
+                }
+                if (timeout.Elapsed.TotalSeconds > SyncTestSignal.DurationSeconds + 3)
+                {
+                    throw new TimeoutException();
+                }
+
+                var frames = (int)Math.Min(bufferFrames - padding, (uint)(total - position));
+                if (frames != 0)
+                {
+                    for (var i = 0; i < frames; i++)
+                    {
+                        var (left, right) = SyncTestSignal.SampleAt((position + i) / (double)format.SampleRate);
+                        var offset = i * format.BlockAlign;
+                        for (var channel = 0; channel < format.Channels; channel++)
+                        {
+                            var value = channel == 0 ? left : channel == 1 ? right : 0;
+                            AudioFrameHistory.WriteSample(buffer.AsSpan(offset + channel * bytes, bytes),
+                                format.Bits, validBits, ieeeFloat, value);
+                        }
+                    }
+
+                    renderClient.GetBuffer((uint)frames, out var output);
+                    try { Marshal.Copy(buffer, 0, output, frames * format.BlockAlign); }
+                    finally { renderClient.ReleaseBuffer((uint)frames, CoreAudio.BufferFlags.None); }
+                    position += frames;
+                }
+                await Task.Delay(10, cancellation);
+            }
+        }
+
+        public void Release()
+        {
+            Stop();
+            CoreAudio.ReleaseComObject(renderClient);
+            CoreAudio.ReleaseComObject(audioClient);
         }
 
         public void WriteTone(double frequency, double amplitude)
@@ -156,6 +220,13 @@ internal sealed class TestTonePlayer : IDisposable
     {
         get => mode;
         set => mode = value;
+    }
+
+    public static async Task PlaySyncTestAsync(AudioDeviceInfo source, CancellationToken cancellation)
+    {
+        var output = new RenderOutput(source);
+        try { await output.PlaySyncSignalAsync(cancellation); }
+        finally { output.Release(); }
     }
 
     public void Dispose()

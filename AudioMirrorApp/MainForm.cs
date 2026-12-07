@@ -47,6 +47,7 @@ internal sealed class MainForm : Form
     private readonly Label formatLabel = new() { AutoSize = false, Height = 42, Dock = DockStyle.Fill };
     private readonly StatusLabel statusLabel = new() { Height = 200, Dock = DockStyle.Fill };
     private readonly Label syncChartTitle = new() { AutoSize = true };
+    private readonly Button syncTestButton = new() { AutoSize = true, Enabled = false };
     private readonly SyncChart syncChart = new() { Height = 170, Dock = DockStyle.Top, Margin = new Padding(0) };
     private readonly Panel navigationPanel = new() { Dock = DockStyle.Fill };
     private readonly Button navOverviewButton = new() { Text = "Overview" };
@@ -96,6 +97,7 @@ internal sealed class MainForm : Form
     private string deviceRefreshReasonKey = "DeviceChange";
     private IReadOnlyList<AudioDeviceInfo> devices = [];
     private WasapiMirrorEngine? engine;
+    private CancellationTokenSource? syncTestCancellation;
 
     public MainForm(bool startAfterShown)
     {
@@ -145,6 +147,7 @@ internal sealed class MainForm : Form
         }
 
         notifyIcon.Visible = false;
+        syncTestCancellation?.Cancel();
         notifyIcon.Dispose();
         engine?.Dispose();
         DisposeDevices(devices);
@@ -410,7 +413,10 @@ internal sealed class MainForm : Form
             Margin = new Padding(0)
         };
         syncChartTitle.Font = FluentTheme.Font(11.5f, FontStyle.Bold);
-        chartContent.Controls.Add(syncChartTitle, 0, 0);
+        var chartHeader = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Margin = new Padding(0) };
+        chartHeader.Controls.Add(syncChartTitle);
+        chartHeader.Controls.Add(syncTestButton);
+        chartContent.Controls.Add(chartHeader, 0, 0);
         chartContent.Controls.Add(syncChart, 0, 1);
         chartCard.Controls.Add(chartContent);
 
@@ -599,9 +605,15 @@ internal sealed class MainForm : Form
             {
                 menuSplitItem.Checked = splitLeftRightBox.Checked;
             }
+            if (!splitLeftRightBox.Checked)
+            {
+                syncTestCancellation?.Cancel();
+            }
             PushLiveSettings();
+            UpdateSyncTestButton();
         };
         statsTimer.Tick += (_, _) => UpdateStatus();
+        syncTestButton.Click += async (_, _) => await ToggleSyncTestAsync();
         meterTimer.Tick += (_, _) => UpdateMeters();
         watchdogTimer.Tick += (_, _) => WatchdogTick();
         deviceRefreshTimer.Tick += (_, _) => DeviceRefreshTick();
@@ -728,6 +740,8 @@ internal sealed class MainForm : Form
         statusTitleLabel.ForeColor = colors.Text;
         syncChartTitle.Text = AppText.T("SyncChartTitle");
         syncChartTitle.ForeColor = colors.Text;
+        UpdateSyncTestButton();
+        SetTooltip(AppText.T("SyncTestHint"), syncTestButton);
         statusLabel.BackColor = colors.Surface;
         statusLabel.ForeColor = colors.SecondaryText;
         formatLabel.ForeColor = colors.SecondaryText;
@@ -739,7 +753,7 @@ internal sealed class MainForm : Form
 
         FluentTheme.StyleButton(startButton, colors, primary: true);
         FluentTheme.StyleButton(stopButton, colors, destructive: true);
-        foreach (var button in new[] { refreshButton, saveButton, startupButton, soundSettingsButton, fixVolumeButton, syncButton, testButton })
+        foreach (var button in new[] { refreshButton, saveButton, startupButton, soundSettingsButton, fixVolumeButton, syncButton, testButton, syncTestButton })
         {
             FluentTheme.StyleButton(button, colors);
         }
@@ -1079,6 +1093,7 @@ internal sealed class MainForm : Form
 
     private void StopMirror(bool userRequested = true)
     {
+        syncTestCancellation?.Cancel();
         if (userRequested)
         {
             desiredMirroring = false;
@@ -1180,6 +1195,7 @@ internal sealed class MainForm : Form
     {
         var snapshot = engine?.Sync;
         syncChart.Observe(engine, snapshot);
+        UpdateSyncTestButton();
         if (engine is null)
         {
             statusTitleLabel.ForeColor = FluentTheme.Current.Text;
@@ -1222,13 +1238,74 @@ internal sealed class MainForm : Form
         UpdateMeters();
     }
 
-    private sealed class StatusLabel : Label
+    private void UpdateSyncTestButton()
+    {
+        syncTestButton.Text = AppText.T(syncTestCancellation is null ? "SyncTestPlay" : "SyncTestStop");
+        syncTestButton.Enabled = syncTestCancellation is not null ||
+            (engine is { LastError: null } && splitLeftRightBox.Checked);
+    }
+
+    private async Task ToggleSyncTestAsync()
+    {
+        if (syncTestCancellation is { } playing)
+        {
+            playing.Cancel();
+            return;
+        }
+
+        if (engine is not { LastError: null } || !splitLeftRightBox.Checked)
+        {
+            return;
+        }
+
+        using var cancellation = new CancellationTokenSource();
+        syncTestCancellation = cancellation;
+        UpdateSyncTestButton();
+        try
+        {
+            await TestTonePlayer.PlaySyncTestAsync(SelectedDevice(sourceBox), cancellation.Token);
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, ex.Message, AppText.T("SyncTestPlay"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        finally
+        {
+            syncTestCancellation = null;
+            if (!IsDisposed)
+            {
+                UpdateSyncTestButton();
+            }
+        }
+    }
+
+    private sealed class StatusLabel : Control
     {
         public StatusLabel()
         {
-            // Paint the card-colored background and the changing text in a single pass.
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
-                ControlStyles.OptimizedDoubleBuffer, true);
+                ControlStyles.OptimizedDoubleBuffer | ControlStyles.Opaque |
+                ControlStyles.ResizeRedraw, true);
+            TabStop = false;
+            AccessibleRole = AccessibleRole.StaticText;
+        }
+
+        protected override void OnTextChanged(EventArgs e)
+        {
+            base.OnTextChanged(e);
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.Clear(BackColor);
+            var textBounds = Rectangle.FromLTRB(Padding.Left, Padding.Top,
+                ClientSize.Width - Padding.Right, ClientSize.Height - Padding.Bottom);
+            TextRenderer.DrawText(e.Graphics, Text, Font, textBounds, ForeColor,
+                TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.NoPrefix);
         }
     }
 
@@ -1491,6 +1568,7 @@ internal sealed class MainForm : Form
         }
 
         restarting = true;
+        syncTestCancellation?.Cancel();
         desiredMirroring = true;
         statusLabel.Text = AppText.F("Restarting", AppText.T(reasonKey));
         try
