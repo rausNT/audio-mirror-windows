@@ -131,6 +131,8 @@ AudioMirror aligns the outputs automatically in shared-mode WASAPI. It timestamp
 
 The auto-sync status reports the estimated T2−T1 timing residual after manual offsets, the individual errors against the source-based targets, correction in ppm, and glitch counters. HDMI/DP raw values come from the driver when available. They have no confirmed unit or unknown-value convention in the Windows documentation and are used for diagnostics only.
 
+The Output timing chart shows the last 60 seconds of the estimated T2−T1 offset and the residual after accounting for the requested manual delays. Positive values indicate that T2 is behind. Gaps mark periods without reliable measurements or after stream restarts.
+
 The status area starts with a human-readable state such as `Running normally`,
 `No source audio`, `Waiting for devices`, or `Target buffer dropping frames`.
 Raw captured/written counters remain visible below for diagnostics. If no

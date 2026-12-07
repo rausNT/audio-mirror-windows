@@ -46,6 +46,8 @@ internal sealed class MainForm : Form
     private readonly Label statusTitleLabel = new() { AutoSize = true };
     private readonly Label formatLabel = new() { AutoSize = false, Height = 42, Dock = DockStyle.Fill };
     private readonly Label statusLabel = new() { AutoSize = false, Height = 76, Dock = DockStyle.Fill };
+    private readonly Label syncChartTitle = new() { AutoSize = true };
+    private readonly SyncChart syncChart = new() { Height = 170, Dock = DockStyle.Top, Margin = new Padding(0) };
     private readonly Panel navigationPanel = new() { Dock = DockStyle.Fill };
     private readonly Button navOverviewButton = new() { Text = "Overview" };
     private readonly Button navSoundButton = new() { Text = "Sound settings" };
@@ -233,9 +235,10 @@ internal sealed class MainForm : Form
             Dock = DockStyle.Top,
             AutoSize = true,
             ColumnCount = 1,
-            RowCount = 5
+            RowCount = 6
         };
         content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -393,11 +396,32 @@ internal sealed class MainForm : Form
         bottomGrid.Controls.Add(formatCard, 0, 0);
         bottomGrid.Controls.Add(statusCard, 1, 0);
 
+        var chartCard = new CardPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            Padding = new Padding(22, 14, 22, 14),
+            Margin = new Padding(0, 0, 0, 12)
+        };
+        var chartContent = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            ColumnCount = 1,
+            RowCount = 2,
+            Margin = new Padding(0)
+        };
+        syncChartTitle.Font = FluentTheme.Font(11.5f, FontStyle.Bold);
+        chartContent.Controls.Add(syncChartTitle, 0, 0);
+        chartContent.Controls.Add(syncChart, 0, 1);
+        chartCard.Controls.Add(chartContent);
+
         content.Controls.Add(pageTitleLabel, 0, 0);
         content.Controls.Add(pageDescriptionLabel, 0, 1);
         content.Controls.Add(routingCard, 0, 2);
         content.Controls.Add(controlCard, 0, 3);
-        content.Controls.Add(bottomGrid, 0, 4);
+        content.Controls.Add(chartCard, 0, 4);
+        content.Controls.Add(bottomGrid, 0, 5);
         scrollHost.Controls.Add(content);
 
         shell.Controls.Add(navigationPanel, 0, 0);
@@ -704,6 +728,8 @@ internal sealed class MainForm : Form
         routingDescriptionLabel.ForeColor = colors.SecondaryText;
         hintLabel.ForeColor = colors.SecondaryText;
         statusTitleLabel.ForeColor = colors.Text;
+        syncChartTitle.Text = AppText.T("SyncChartTitle");
+        syncChartTitle.ForeColor = colors.Text;
         statusLabel.ForeColor = colors.SecondaryText;
         formatLabel.ForeColor = colors.SecondaryText;
         StyleNavButton(navOverviewButton, colors, selected: true);
@@ -1153,6 +1179,8 @@ internal sealed class MainForm : Form
 
     private void UpdateStatus()
     {
+        var snapshot = engine?.Sync;
+        syncChart.Observe(engine, snapshot);
         if (engine is null)
         {
             statusTitleLabel.ForeColor = FluentTheme.Current.Text;
@@ -1169,7 +1197,7 @@ internal sealed class MainForm : Form
         var hasDroppedFrames = engine.FirstDroppedFrames > 0 ||
             engine.SecondDroppedFrames > 0 ||
             engine.ThirdDroppedFrames > 0;
-        var noSourceAudio = engine.Sync?.SourceActive != true;
+        var noSourceAudio = snapshot?.SourceActive != true;
         var summary = noSourceAudio
             ? AppText.T("StatusNoSourceAudio")
             : hasDroppedFrames
@@ -1189,15 +1217,14 @@ internal sealed class MainForm : Form
             AppText.F("FormatLine", engine.Format.SampleRate, engine.Format.Channels, engine.Format.Bits, splitLeftRightBox.Checked ? AppText.T("ModeSplit") : AppText.T("ModeStereo")) + Environment.NewLine +
             AppText.F("PacketsLine", engine.Packets, engine.CapturedFrames, engine.FirstWrittenFrames, engine.FirstDroppedFrames, engine.SecondWrittenFrames, engine.SecondDroppedFrames) +
             thirdStats + Environment.NewLine +
-            SyncStatus(engine) +
+            SyncStatus(engine, snapshot) +
             error +
             (noSourceAudio ? $"{Environment.NewLine}{AppText.T("NoAudioReachingSource")}" : "");
         UpdateMeters();
     }
 
-    private static string SyncStatus(WasapiMirrorEngine engine)
+    private static string SyncStatus(WasapiMirrorEngine engine, WasapiMirrorEngine.SyncSnapshot? sync)
     {
-        var sync = engine.Sync;
         if (sync is null)
         {
             return AppText.T("AutoSyncAcquiring");

@@ -8,8 +8,9 @@ internal sealed class WasapiMirrorEngine : IDisposable
     private enum ChannelMode { Stereo, LeftToMono, RightToMono }
 
     internal sealed record SyncSnapshot(
+        double Time,
         bool SourceActive, bool EstimatedTiming, bool SourceClockReliable, bool OutputClocksReliable,
-        double? PairOffsetMs, double? FirstErrorMs, double? SecondErrorMs,
+        double? PairOffsetMs, double? RawPairOffsetMs, double? FirstErrorMs, double? SecondErrorMs,
         double FirstPpm, double SecondPpm, long CaptureGaps, long DiscontinuityFlags, long BadTimestamps, long Underruns);
 
     private sealed class RenderSink : IDisposable
@@ -579,22 +580,29 @@ internal sealed class WasapiMirrorEngine : IDisposable
         double? firstError = null;
         double? secondError = null;
         double? offset = null;
+        double? rawOffset = null;
         if (sourceActive && clock.HasSample)
         {
-            if (firstSink.TryGetPlayingFrame(now, out var first, out var firstDelay))
+            var firstAvailable = firstSink.TryGetPlayingFrame(now, out var first, out var firstDelay);
+            var secondAvailable = secondSink.TryGetPlayingFrame(now, out var second, out var secondDelay);
+            if (firstAvailable)
             {
                 firstError = (PlaybackSync.SourcePosition(clock, now, firstDelay) - first) * 1000 / clock.Rate;
             }
-            if (secondSink.TryGetPlayingFrame(now, out var second, out var secondDelay))
+            if (secondAvailable)
             {
                 secondError = (PlaybackSync.SourcePosition(clock, now, secondDelay) - second) * 1000 / clock.Rate;
             }
             offset = secondError - firstError;
+            if (firstAvailable && secondAvailable)
+            {
+                rawOffset = (first - second) * 1000 / clock.Rate;
+            }
         }
 
         var estimatedTiming = !timeline.HasRecentTimestamp(now) || !firstSink.HasClock(now) || !secondSink.HasClock(now);
-        Volatile.Write(ref sync, new SyncSnapshot(sourceActive, estimatedTiming, timeline.IsReliable(now),
-            firstSink.HasStableClock(now) && secondSink.HasStableClock(now), offset, firstError, secondError,
+        Volatile.Write(ref sync, new SyncSnapshot(now, sourceActive, estimatedTiming, timeline.IsReliable(now),
+            firstSink.HasStableClock(now) && secondSink.HasStableClock(now), offset, rawOffset, firstError, secondError,
             firstSink.Ppm, secondSink.Ppm, timeline.Gaps, timeline.DiscontinuityFlags, timeline.BadTimestamps,
             firstSink.Underruns + secondSink.Underruns + (thirdSink?.Underruns ?? 0)));
     }

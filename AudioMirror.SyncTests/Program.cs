@@ -77,6 +77,7 @@ var tests = new (string Name, Action Run)[]
     ("Playback mapping relates submitted frames to the same content", Map),
     ("Tenths of a millisecond survive settings and playback calculations", FractionalDelay),
     ("Three independent clocks converge and maintain distinct manual offsets", SimulatedDrift),
+    ("Live timing history keeps signed values and breaks on unreliable clocks and restarts", TimingHistory),
     ("SDK HDMI/DP sink info layout", JackLayout)
 };
 
@@ -293,6 +294,32 @@ static void SimulatedDrift()
     Near(source.Rate, sourceRate, 1);
     Check(worstPairMs < 0.5, "T1 and T2 converge after start and after live manual change");
     Console.WriteLine($"  Maximum simulated T1/T2 residual after settling: {worstPairMs:F3} ms");
+}
+
+static void TimingHistory()
+{
+    var history = new SyncHistory();
+    static WasapiMirrorEngine.SyncSnapshot Snapshot(double time, double raw, double residual) =>
+        new(time, true, false, true, true, residual, raw, 0, residual, 0, 0, 0, 0, 0, 0);
+
+    history.Observe(100.1, Snapshot(100, 4, -0.2), newStream: true);
+    history.Observe(100.2, Snapshot(100, 4, -0.2), newStream: false);
+    Check(history.Points.Count() == 1 && history.Current is { StartsSegment: true },
+        "A repeated UI refresh must not duplicate a measurement");
+    history.Observe(100.6, Snapshot(100.5, 3, 0.4), newStream: false);
+    Check(history.Current is { StartsSegment: false, OffsetMs: 3, ResidualMs: 0.4 }, "Points keep their sign");
+    Near(history.AxisLimit(), 5, 0);
+
+    history.Observe(101, Snapshot(101, 0, 0) with { SourceClockReliable = false }, newStream: false);
+    Check(history.Current is null && history.Points.Count() == 2, "Unreliable timing must leave a gap, never a zero");
+    history.Observe(101.6, Snapshot(101.5, 0, 0), newStream: false);
+    Check(history.Current is { StartsSegment: true, ResidualMs: 0 }, "A measured zero after the gap is valid");
+    history.Observe(102.1, Snapshot(102, 0, 0), newStream: true);
+    Check(history.Current is { StartsSegment: true }, "A new stream starts a separate line");
+    history.Observe(104, Snapshot(102, 0, 0), newStream: false);
+    Check(history.Current is null, "A stale snapshot cannot be shown as live");
+    history.Observe(163, null, newStream: false);
+    Check(!history.Points.Any() && history.AxisLimit() == 1, "Points expire outside the 60-second window");
 }
 
 static void JackLayout()
