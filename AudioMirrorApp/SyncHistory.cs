@@ -13,6 +13,12 @@ internal sealed class SyncHistory
     public IEnumerable<Point> Points => points;
     public Point? Current => previous;
 
+    public int VisibleSeconds(double now)
+    {
+        var age = points.TryPeek(out var oldest) ? now - oldest.Time : 0;
+        return age <= 15 ? 15 : age <= 30 ? 30 : WindowSeconds;
+    }
+
     public void Observe(double now, WasapiMirrorEngine.SyncSnapshot? snapshot, bool newStream)
     {
         while (points.TryPeek(out var oldest) && oldest.Time < now - WindowSeconds)
@@ -55,7 +61,12 @@ internal sealed class SyncHistory
 
     public double AxisLimit()
     {
-        var largest = 1.0;
+        if (points.Count == 0)
+        {
+            return 1;
+        }
+
+        var largest = 0.02;
         foreach (var point in points)
         {
             largest = Math.Max(largest, Math.Max(Math.Abs(point.OffsetMs ?? 0), Math.Abs(point.ResidualMs ?? 0)));
@@ -66,15 +77,29 @@ internal sealed class SyncHistory
 
     public (double Min, double Max) LatencyAxis()
     {
-        var min = 0.0;
-        var max = 10.0;
+        var min = double.PositiveInfinity;
+        var max = double.NegativeInfinity;
         foreach (var point in points)
         {
-            min = Math.Min(min, Math.Min(point.FirstLatencyMs ?? 0, point.SecondLatencyMs ?? 0));
-            max = Math.Max(max, Math.Max(point.FirstLatencyMs ?? 0, point.SecondLatencyMs ?? 0));
+            if (point.FirstLatencyMs is { } first)
+            {
+                min = Math.Min(min, first);
+                max = Math.Max(max, first);
+            }
+            if (point.SecondLatencyMs is { } second)
+            {
+                min = Math.Min(min, second);
+                max = Math.Max(max, second);
+            }
         }
 
-        return (min < 0 ? -RoundLimit(-min) : 0, RoundLimit(max));
+        if (!double.IsFinite(min))
+        {
+            return (0, 10);
+        }
+
+        var step = RoundLimit(Math.Max(0.02, (max - min) / 4));
+        return ((Math.Floor(min / step) - 1) * step, (Math.Ceiling(max / step) + 1) * step);
     }
 
     private static double? Finite(double? value) =>

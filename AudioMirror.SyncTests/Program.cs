@@ -329,8 +329,15 @@ static void TimingHistory()
         FirstLatencyMs = 105, SecondLatencyMs = null, SourceActive = false }, newStream: true);
     Check(history.Current is { FirstLatencyMs: 105, SecondLatencyMs: null, OffsetMs: null },
         "One mapped output must remain visible while draining its queued tail");
-    Check(history.LatencyAxis() == (0, 200) && history.AxisLimit() == 1,
-        "Absolute latency must not change the scale of relative timing");
+    var zoomed = history.LatencyAxis();
+    Check(zoomed.Min < 105 && zoomed.Max > 105 && zoomed.Max - zoomed.Min < 0.1,
+        "Latency zoom must surround the actual value at a useful scale");
+    Near(history.AxisLimit(), 0.02, 1e-12);
+    Check(history.VisibleSeconds(166) == 15 && history.VisibleSeconds(181) == 30 &&
+        history.VisibleSeconds(199) == 60, "A new trace should use the available width");
+    history.Observe(164.5, Snapshot(164.5, 0, 0) with { FirstLatencyMs = 100, SecondLatencyMs = 165 }, false);
+    zoomed = history.LatencyAxis();
+    Check(zoomed.Min < 100 && zoomed.Max > 165, "Zoom must retain visible latency excursions");
 
     var clock = new AudioClockModel(48_000);
     clock.Observe(4800, 1000);
