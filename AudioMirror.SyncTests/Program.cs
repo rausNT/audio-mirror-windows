@@ -299,6 +299,13 @@ static void SimulatedDrift()
 
 static void TimingHistory()
 {
+    Check(SyncHistory.ClassifyResidual(-1) == SyncHistory.ResidualBand.Good &&
+        SyncHistory.ClassifyResidual(1.001) == SyncHistory.ResidualBand.Fair &&
+        SyncHistory.ClassifyResidual(-3) == SyncHistory.ResidualBand.Fair &&
+        SyncHistory.ClassifyResidual(3.001) == SyncHistory.ResidualBand.Poor &&
+        SyncHistory.ClassifyResidual(-10) == SyncHistory.ResidualBand.Poor &&
+        SyncHistory.ClassifyResidual(10.001) == SyncHistory.ResidualBand.Severe,
+        "Quality bands must use absolute error and the configured boundaries");
     var history = new SyncHistory();
     static WasapiMirrorEngine.SyncSnapshot Snapshot(double time, double raw, double residual) =>
         new(time, true, false, true, true, residual, raw, 0, residual, 0, 0, 0, 0, 0, 0);

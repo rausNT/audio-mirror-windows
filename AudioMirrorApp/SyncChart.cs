@@ -9,6 +9,7 @@ internal sealed class SyncChart : Control
     private double now;
     private string status = "";
     private string latencyStatus = "";
+    private SyncHistory.ResidualBand? band;
     private WasapiMirrorEngine? previousEngine;
 
     public SyncChart()
@@ -24,9 +25,13 @@ internal sealed class SyncChart : Control
         now = Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
         history.Observe(now, engine?.LastError is null ? snapshot : null, !ReferenceEquals(previousEngine, engine));
         previousEngine = engine;
+        band = history.Current is { Provisional: false, ResidualMs: double residual }
+            ? SyncHistory.ClassifyResidual(residual)
+            : null;
         status = history.Current is { } point
             ? AppText.F("SyncChartCurrent", Signed(point.OffsetMs), Signed(point.ResidualMs)) +
-                (point.Provisional ? "  " + AppText.T("SyncChartProvisional") : "")
+                (point.Provisional ? "  " + AppText.T("SyncChartProvisional") : band is { } currentBand
+                    ? "  [" + AppText.T("SyncBand" + currentBand) + "]" : "")
             : AppText.T(engine is null ? "SyncChartStopped" :
                 engine.LastError is not null ? "SyncChartUnavailable" :
                 snapshot is { SourceActive: false } ? "SyncChartIdle" : "SyncChartWaiting");
@@ -47,7 +52,9 @@ internal sealed class SyncChart : Control
         var dpi = DeviceDpi / 96f;
         var gap = (int)Math.Ceiling(5 * dpi);
         var rawColor = colors.SecondaryText;
-        var residualColor = colors.Info;
+        var residualColor = colors.SecondaryText;
+        var burgundy = SystemInformation.HighContrast ? colors.Text :
+            colors.Dark ? Color.FromArgb(230, 126, 161) : Color.FromArgb(125, 34, 65);
         var limit = history.AxisLimit();
         var (latencyMin, latencyMax) = history.LatencyAxis();
         var visibleSeconds = history.VisibleSeconds(now);
@@ -59,7 +66,7 @@ internal sealed class SyncChart : Control
         var left = axisWidth + gap;
         var right = Width - TextRenderer.MeasureText(AppText.T("SyncChartNow"), Font).Width / 2 - gap;
         var top = height + 2 * gap;
-        var bottom = Height - 3 * height - 3 * gap;
+        var bottom = Height - 4 * height - 4 * gap;
         var plotHeight = (bottom - top - height - 3 * gap) / 2;
         if (right <= left || plotHeight <= 0)
         {
@@ -71,6 +78,11 @@ internal sealed class SyncChart : Control
         using var zeroPen = new Pen(colors.SecondaryText) { DashStyle = DashStyle.Dot };
         using var rawPen = new Pen(rawColor, 1.4f * dpi) { DashStyle = DashStyle.Dash };
         using var residualPen = new Pen(residualColor, 2.4f * dpi);
+        using var goodPen = new Pen(colors.Success, residualPen.Width);
+        using var fairPen = new Pen(colors.Warning, residualPen.Width);
+        using var poorPen = new Pen(colors.Error, residualPen.Width);
+        using var severePen = new Pen(burgundy, residualPen.Width);
+        Pen[] bandPens = [goodPen, fairPen, poorPen, severePen];
         using var firstPen = new Pen(colors.Success, 2.6f * dpi);
         using var secondPen = new Pen(colors.Warning, 1.6f * dpi) { DashStyle = DashStyle.Dash };
         var offsetPlot = Rectangle.FromLTRB(left, top, right, top + plotHeight);
@@ -93,16 +105,23 @@ internal sealed class SyncChart : Control
         }
         TimeText(AppText.T("SyncChartNow"), right);
 
-        DrawSeries(offsetPlot, residualPen, p => p.ResidualMs, -limit, limit, shadeToZero: true);
         DrawSeries(offsetPlot, rawPen, p => p.OffsetMs, -limit, limit);
+        DrawSeries(offsetPlot, residualPen, p => p.ResidualMs, -limit, limit, qualityPens: bandPens);
         DrawSeries(latencyPlot, firstPen, p => p.FirstLatencyMs, latencyMin, latencyMax);
         DrawSeries(latencyPlot, secondPen, p => p.SecondLatencyMs, latencyMin, latencyMax);
 
         var keyY = bottom + height + 2 * gap;
         var secondKey = DrawKey(rawPen, AppText.T("SyncChartRaw"), left, keyY) + 2 * gap;
-        DrawKey(residualPen, AppText.T("SyncChartResidual"), secondKey, keyY);
+        DrawKey(band is { } current ? bandPens[(int)current] : residualPen,
+            AppText.T("SyncChartResidual"), secondKey, keyY);
+        var bandX = left;
+        for (var index = 0; index < bandPens.Length; index++)
+        {
+            var label = AppText.T("SyncRange" + (SyncHistory.ResidualBand)index);
+            bandX = DrawKey(bandPens[index], label, bandX, keyY + height + gap) + 2 * gap;
+        }
         TextRenderer.DrawText(g, AppText.T("SyncChartDirection"), Font,
-            new Rectangle(left, keyY + height + gap, Width - left, height), colors.SecondaryText,
+            new Rectangle(left, keyY + 2 * (height + gap), Width - left, height), colors.SecondaryText,
             TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
 
         void DrawPlot(Rectangle plot, double min, double max, string maxText, string minText, Color accent)
@@ -165,7 +184,7 @@ internal sealed class SyncChart : Control
         }
 
         void DrawSeries(Rectangle plot, Pen pen, Func<SyncHistory.Point, double?> select,
-            double min, double max, bool shadeToZero = false)
+            double min, double max, Pen[]? qualityPens = null)
         {
             var clip = g.Save();
             g.SetClip(Rectangle.FromLTRB(plot.Left, plot.Top, plot.Right + 1, plot.Bottom + 1));
@@ -173,10 +192,8 @@ internal sealed class SyncChart : Control
             {
                 DashStyle = pen.DashStyle
             };
-            using var shadeBrush = new SolidBrush(Color.FromArgb(21, pen.Color));
-            using var markerBrush = new SolidBrush(pen.Color);
             var segment = new List<PointF>();
-            var provisional = false;
+            var stroke = pen;
             foreach (var point in history.Points)
             {
                 if (now - point.Time > visibleSeconds)
@@ -193,7 +210,10 @@ internal sealed class SyncChart : Control
                         continue;
                     }
                 }
-                else if (segment.Count > 0 && provisional != point.Provisional)
+
+                var nextStroke = point.Provisional ? provisionalPen :
+                    qualityPens is null ? pen : qualityPens[(int)SyncHistory.ClassifyResidual(value.Value)];
+                if (segment.Count > 0 && !ReferenceEquals(stroke, nextStroke))
                 {
                     var end = segment[^1];
                     Flush();
@@ -203,10 +223,11 @@ internal sealed class SyncChart : Control
                 var x = plot.Right - (float)((now - point.Time) / visibleSeconds) * plot.Width;
                 var y = plot.Bottom - (float)((value.Value - min) / (max - min)) * plot.Height;
                 segment.Add(new PointF(x, y));
-                provisional = point.Provisional;
+                stroke = nextStroke;
             }
-            if (segment.Count > 0 && history.Current is not null && !provisional)
+            if (segment.Count > 0 && history.Current is not null && !ReferenceEquals(stroke, provisionalPen))
             {
+                using var markerBrush = new SolidBrush(stroke.Color);
                 var end = segment[^1];
                 var radius = 2.2f * dpi;
                 g.FillEllipse(markerBrush, end.X - radius, end.Y - radius, radius * 2, radius * 2);
@@ -216,15 +237,8 @@ internal sealed class SyncChart : Control
 
             void Flush()
             {
-                var stroke = provisional ? provisionalPen : pen;
                 if (segment.Count >= 2)
                 {
-                    if (shadeToZero && !provisional)
-                    {
-                        var zero = plot.Bottom + (float)(min / (max - min)) * plot.Height;
-                        var area = new List<PointF>(segment) { new(segment[^1].X, zero), new(segment[0].X, zero) };
-                        g.FillPolygon(shadeBrush, area.ToArray());
-                    }
                     g.DrawLines(stroke, segment.ToArray());
                 }
                 else if (segment.Count == 1)

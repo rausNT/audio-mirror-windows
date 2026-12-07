@@ -48,7 +48,7 @@ internal sealed class MainForm : Form
     private readonly StatusLabel statusLabel = new() { Height = 200, Dock = DockStyle.Fill };
     private readonly Label syncChartTitle = new() { AutoSize = true };
     private readonly Button syncTestButton = new() { AutoSize = true, Enabled = false };
-    private readonly SyncChart syncChart = new() { Height = 340, Dock = DockStyle.Top, Margin = new Padding(0) };
+    private readonly SyncChart syncChart = new() { Height = 362, Dock = DockStyle.Top, Margin = new Padding(0) };
     private readonly Panel navigationPanel = new() { Dock = DockStyle.Fill };
     private readonly Button navOverviewButton = new() { Text = "Overview" };
     private readonly Button navSoundButton = new() { Text = "Sound settings" };

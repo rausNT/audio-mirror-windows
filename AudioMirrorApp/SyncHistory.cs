@@ -2,6 +2,16 @@ namespace AudioMirrorApp;
 
 internal sealed class SyncHistory
 {
+    internal enum ResidualBand { Good, Fair, Poor, Severe }
+
+    public static ResidualBand ClassifyResidual(double milliseconds) => Math.Abs(milliseconds) switch
+    {
+        <= 1 => ResidualBand.Good,
+        <= 3 => ResidualBand.Fair,
+        <= 10 => ResidualBand.Poor,
+        _ => ResidualBand.Severe
+    };
+
     public const int WindowSeconds = 60;
     private const double MaxSampleAge = 1.25;
     private readonly Queue<Point> points = new();
