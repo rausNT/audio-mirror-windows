@@ -29,6 +29,7 @@ internal sealed class AudioClockModel
 
     public double FrameAt(double time) => anchorFrame + (time - anchorTime) * Rate;
     public double TimeAt(double frame) => anchorTime + (frame - anchorFrame) / Rate;
+    public double ElapsedMs(double frame, double time) => (FrameAt(time) - frame) * 1000 / Rate;
 
     public void Reset()
     {

@@ -311,8 +311,11 @@ static void TimingHistory()
     Check(history.Current is { StartsSegment: false, OffsetMs: 3, ResidualMs: 0.4 }, "Points keep their sign");
     Near(history.AxisLimit(), 5, 0);
 
-    history.Observe(101, Snapshot(101, 0, 0) with { SourceClockReliable = false }, newStream: false);
-    Check(history.Current is null && history.Points.Count() == 2, "Unreliable timing must leave a gap, never a zero");
+    history.Observe(100.8, Snapshot(100.8, 0.3, 0.1) with { SourceClockReliable = false }, newStream: false);
+    Check(history.Current is { Provisional: true, OffsetMs: 0.3 },
+        "A mapped sample remains visible while the source clock settles");
+    history.Observe(101, Snapshot(101, 0, 0) with { RawPairOffsetMs = null, PairOffsetMs = null }, newStream: false);
+    Check(history.Current is null && history.Points.Count() == 3, "Missing timing must leave a gap, never a zero");
     history.Observe(101.6, Snapshot(101.5, 0, 0), newStream: false);
     Check(history.Current is { StartsSegment: true, ResidualMs: 0 }, "A measured zero after the gap is valid");
     history.Observe(102.1, Snapshot(102, 0, 0), newStream: true);
@@ -321,6 +324,17 @@ static void TimingHistory()
     Check(history.Current is null, "A stale snapshot cannot be shown as live");
     history.Observe(163, null, newStream: false);
     Check(!history.Points.Any() && history.AxisLimit() == 1, "Points expire outside the 60-second window");
+
+    history.Observe(164, Snapshot(164, 0, 0) with { RawPairOffsetMs = null, PairOffsetMs = null,
+        FirstLatencyMs = 105, SecondLatencyMs = null, SourceActive = false }, newStream: true);
+    Check(history.Current is { FirstLatencyMs: 105, SecondLatencyMs: null, OffsetMs: null },
+        "One mapped output must remain visible while draining its queued tail");
+    Check(history.LatencyAxis() == (0, 200) && history.AxisLimit() == 1,
+        "Absolute latency must not change the scale of relative timing");
+
+    var clock = new AudioClockModel(48_000);
+    clock.Observe(4800, 1000);
+    Near(clock.ElapsedMs(2400, 1000.050), 100, 1e-8);
 }
 
 static void ListeningTest()
