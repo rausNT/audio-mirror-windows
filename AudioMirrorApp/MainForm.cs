@@ -45,7 +45,7 @@ internal sealed class MainForm : Form
     private readonly Label formatTitleLabel = new() { AutoSize = true };
     private readonly Label statusTitleLabel = new() { AutoSize = true };
     private readonly Label formatLabel = new() { AutoSize = false, Height = 42, Dock = DockStyle.Fill };
-    private readonly Label statusLabel = new() { AutoSize = false, Height = 76, Dock = DockStyle.Fill };
+    private readonly StatusLabel statusLabel = new() { Height = 200, Dock = DockStyle.Fill };
     private readonly Label syncChartTitle = new() { AutoSize = true };
     private readonly SyncChart syncChart = new() { Height = 170, Dock = DockStyle.Top, Margin = new Padding(0) };
     private readonly Panel navigationPanel = new() { Dock = DockStyle.Fill };
@@ -376,8 +376,6 @@ internal sealed class MainForm : Form
             RowCount = 2
         };
         statusTitleLabel.Font = FluentTheme.Font(11.5f, FontStyle.Bold);
-        statusLabel.BorderStyle = BorderStyle.None;
-        statusLabel.Height = 200;
         statusLabel.Padding = new Padding(0, 6, 0, 0);
         statusContent.Controls.Add(statusTitleLabel, 0, 0);
         statusContent.Controls.Add(statusLabel, 0, 1);
@@ -730,6 +728,7 @@ internal sealed class MainForm : Form
         statusTitleLabel.ForeColor = colors.Text;
         syncChartTitle.Text = AppText.T("SyncChartTitle");
         syncChartTitle.ForeColor = colors.Text;
+        statusLabel.BackColor = colors.Surface;
         statusLabel.ForeColor = colors.SecondaryText;
         formatLabel.ForeColor = colors.SecondaryText;
         StyleNavButton(navOverviewButton, colors, selected: true);
@@ -1221,6 +1220,16 @@ internal sealed class MainForm : Form
             error +
             (noSourceAudio ? $"{Environment.NewLine}{AppText.T("NoAudioReachingSource")}" : "");
         UpdateMeters();
+    }
+
+    private sealed class StatusLabel : Label
+    {
+        public StatusLabel()
+        {
+            // Paint the card-colored background and the changing text in a single pass.
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer, true);
+        }
     }
 
     private static string SyncStatus(WasapiMirrorEngine engine, WasapiMirrorEngine.SyncSnapshot? sync)
