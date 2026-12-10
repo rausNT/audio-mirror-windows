@@ -12,7 +12,7 @@ internal sealed class WasapiMirrorEngine : IDisposable
         bool SourceActive, bool EstimatedTiming, bool SourceClockReliable, bool OutputClocksReliable,
         double? PairOffsetMs, double? RawPairOffsetMs, double? FirstErrorMs, double? SecondErrorMs,
         double FirstPpm, double SecondPpm, long CaptureGaps, long DiscontinuityFlags, long BadTimestamps, long Underruns,
-        double? FirstLatencyMs = null, double? SecondLatencyMs = null);
+        double? FirstLatencyMs = null, double? SecondLatencyMs = null, bool LatencyFromReceipt = false);
 
     private sealed class RenderSink : IDisposable
     {
@@ -592,17 +592,18 @@ internal sealed class WasapiMirrorEngine : IDisposable
             if (firstAvailable)
             {
                 firstError = (PlaybackSync.SourcePosition(clock, now, firstDelay) - first) * 1000 / clock.Rate;
-                firstLatency = recentSourceTime ? clock.ElapsedMs(first, now) : null;
+                firstLatency = recentSourceTime ? clock.ElapsedMs(first, now) : timeline.ReceiptLatencyMs(first, now);
             }
             if (secondAvailable)
             {
                 secondError = (PlaybackSync.SourcePosition(clock, now, secondDelay) - second) * 1000 / clock.Rate;
-                secondLatency = recentSourceTime ? clock.ElapsedMs(second, now) : null;
+                secondLatency = recentSourceTime ? clock.ElapsedMs(second, now) : timeline.ReceiptLatencyMs(second, now);
             }
-            offset = secondError - firstError;
             if (firstAvailable && secondAvailable)
             {
                 rawOffset = (first - second) * 1000 / clock.Rate;
+                // The source's absolute QPC anchor cancels when comparing simultaneous outputs.
+                offset = rawOffset - (secondDelay - firstDelay);
             }
         }
 
@@ -611,7 +612,7 @@ internal sealed class WasapiMirrorEngine : IDisposable
             firstSink.HasStableClock(now) && secondSink.HasStableClock(now), offset, rawOffset, firstError, secondError,
             firstSink.Ppm, secondSink.Ppm, timeline.Gaps, timeline.DiscontinuityFlags, timeline.BadTimestamps,
             firstSink.Underruns + secondSink.Underruns + (thirdSink?.Underruns ?? 0),
-            firstLatency, secondLatency));
+            firstLatency, secondLatency, !recentSourceTime));
     }
 
     private static bool IsFloat(AudioFormatInfo format) =>

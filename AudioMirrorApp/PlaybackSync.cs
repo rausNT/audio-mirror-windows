@@ -252,6 +252,11 @@ internal sealed class PlaybackMap
 
 internal sealed class CaptureTimeline(int sampleRate)
 {
+    private readonly record struct Receipt(long First, long End, double Time);
+    // At 1 ms packets this covers the maximum 2 s manual delay and the sync reserve.
+    private readonly Receipt[] receipts = new Receipt[4096];
+    private int nextReceipt;
+    private int receiptCount;
     private ulong? expectedDeviceFrame;
     private double lastPacketTime = double.NegativeInfinity;
     private double lastTrustedTime = double.NegativeInfinity;
@@ -263,6 +268,20 @@ internal sealed class CaptureTimeline(int sampleRate)
 
     public bool HasRecentTimestamp(double now) => now - lastTrustedTime < 0.25;
     public bool IsReliable(double now) => Clock.HasRate && HasRecentTimestamp(now);
+
+    public double? ReceiptLatencyMs(double frame, double now)
+    {
+        for (var i = 1; i <= receiptCount; i++)
+        {
+            var receipt = receipts[(nextReceipt - i + receipts.Length) % receipts.Length];
+            if (frame >= receipt.First)
+            {
+                return frame < receipt.End ? (now - receipt.Time) * 1000 : null;
+            }
+        }
+
+        return null;
+    }
 
     public long Observe(long nextFrame, int frames, ulong deviceFrame, ulong qpc, double now,
         bool timestampValid, bool discontinuity)
@@ -334,6 +353,10 @@ internal sealed class CaptureTimeline(int sampleRate)
         }
         expectedDeviceFrame = timestampValid ? deviceFrame + (uint)frames
             : expectedDeviceFrame + (uint)frames;
+        var firstFrame = nextFrame + gap;
+        receipts[nextReceipt] = new Receipt(firstFrame, firstFrame + frames, now);
+        nextReceipt = (nextReceipt + 1) % receipts.Length;
+        receiptCount = Math.Min(receiptCount + 1, receipts.Length);
         return gap;
     }
 }

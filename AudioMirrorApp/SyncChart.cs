@@ -35,7 +35,7 @@ internal sealed class SyncChart : Control
             : AppText.T(engine is null ? "SyncChartStopped" :
                 engine.LastError is not null ? "SyncChartUnavailable" :
                 snapshot is { SourceActive: false } ? "SyncChartIdle" : "SyncChartWaiting");
-        latencyStatus = AppText.F("SyncChartLatency",
+        latencyStatus = AppText.F(history.Current is { LatencyFromReceipt: true } ? "SyncChartReceiptLatency" : "SyncChartLatency",
             Milliseconds(history.Current?.FirstLatencyMs), Milliseconds(history.Current?.SecondLatencyMs));
         AccessibleName = AppText.T("SyncChartTitle");
         AccessibleDescription = status + " " + latencyStatus + " " + AppText.T("SyncChartDirection");
@@ -91,7 +91,8 @@ internal sealed class SyncChart : Control
         DrawPlot(latencyPlot, latencyMin, latencyMax, latencyLabel, latencyMin.ToString("0.##"), colors.Success);
         DrawCaption(status, 0);
         var latencyKeyY = offsetPlot.Bottom + gap + height / 2;
-        var latencyTitle = AppText.T("SyncChartLatencyTitle");
+        var latencyTitle = AppText.T(history.Current is { LatencyFromReceipt: true } ?
+            "SyncChartReceiptTitle" : "SyncChartLatencyTitle");
         DrawCaption(latencyTitle, latencyKeyY);
         var firstKey = TextRenderer.MeasureText(latencyTitle, Font).Width + 3 * gap;
         var secondLatencyKey = DrawKey(firstPen,
@@ -107,8 +108,8 @@ internal sealed class SyncChart : Control
 
         DrawSeries(offsetPlot, rawPen, p => p.OffsetMs, -limit, limit);
         DrawSeries(offsetPlot, residualPen, p => p.ResidualMs, -limit, limit, qualityPens: bandPens);
-        DrawSeries(latencyPlot, firstPen, p => p.FirstLatencyMs, latencyMin, latencyMax);
-        DrawSeries(latencyPlot, secondPen, p => p.SecondLatencyMs, latencyMin, latencyMax);
+        DrawSeries(latencyPlot, firstPen, p => p.FirstLatencyMs, latencyMin, latencyMax, latency: true);
+        DrawSeries(latencyPlot, secondPen, p => p.SecondLatencyMs, latencyMin, latencyMax, latency: true);
 
         var keyY = bottom + height + 2 * gap;
         var secondKey = DrawKey(rawPen, AppText.T("SyncChartRaw"), left, keyY) + 2 * gap;
@@ -184,7 +185,7 @@ internal sealed class SyncChart : Control
         }
 
         void DrawSeries(Rectangle plot, Pen pen, Func<SyncHistory.Point, double?> select,
-            double min, double max, Pen[]? qualityPens = null)
+            double min, double max, Pen[]? qualityPens = null, bool latency = false)
         {
             var clip = g.Save();
             g.SetClip(Rectangle.FromLTRB(plot.Left, plot.Top, plot.Right + 1, plot.Bottom + 1));
@@ -194,6 +195,7 @@ internal sealed class SyncChart : Control
             };
             var segment = new List<PointF>();
             var stroke = pen;
+            var fromReceipt = false;
             foreach (var point in history.Points)
             {
                 if (now - point.Time > visibleSeconds)
@@ -202,7 +204,7 @@ internal sealed class SyncChart : Control
                 }
 
                 var value = select(point);
-                if (!value.HasValue || point.StartsSegment)
+                if (!value.HasValue || point.StartsSegment || latency && point.LatencyFromReceipt != fromReceipt)
                 {
                     Flush();
                     if (!value.HasValue)
@@ -211,7 +213,8 @@ internal sealed class SyncChart : Control
                     }
                 }
 
-                var nextStroke = point.Provisional ? provisionalPen :
+                var provisional = latency ? point.LatencyProvisional : point.Provisional;
+                var nextStroke = provisional ? provisionalPen :
                     qualityPens is null ? pen : qualityPens[(int)SyncHistory.ClassifyResidual(value.Value)];
                 if (segment.Count > 0 && !ReferenceEquals(stroke, nextStroke))
                 {
@@ -224,6 +227,7 @@ internal sealed class SyncChart : Control
                 var y = plot.Bottom - (float)((value.Value - min) / (max - min)) * plot.Height;
                 segment.Add(new PointF(x, y));
                 stroke = nextStroke;
+                fromReceipt = point.LatencyFromReceipt;
             }
             if (segment.Count > 0 && history.Current is not null && !ReferenceEquals(stroke, provisionalPen))
             {

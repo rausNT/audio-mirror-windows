@@ -18,7 +18,8 @@ internal sealed class SyncHistory
     private Point? previous;
 
     internal readonly record struct Point(double Time, double? OffsetMs, double? ResidualMs,
-        double? FirstLatencyMs, double? SecondLatencyMs, bool Provisional, bool StartsSegment);
+        double? FirstLatencyMs, double? SecondLatencyMs, bool Provisional, bool LatencyProvisional,
+        bool LatencyFromReceipt, bool StartsSegment);
 
     public IEnumerable<Point> Points => points;
     public Point? Current => previous;
@@ -63,8 +64,9 @@ internal sealed class SyncHistory
         }
 
         var startsSegment = previous is null || snapshot.Time - previous.Value.Time > MaxSampleAge;
-        var provisional = snapshot.EstimatedTiming || !snapshot.SourceClockReliable || !snapshot.OutputClocksReliable;
-        var point = new Point(snapshot.Time, offset, residual, firstLatency, secondLatency, provisional, startsSegment);
+        var latencyProvisional = snapshot.EstimatedTiming || !snapshot.SourceClockReliable || !snapshot.OutputClocksReliable;
+        var point = new Point(snapshot.Time, offset, residual, firstLatency, secondLatency,
+            !snapshot.OutputClocksReliable, latencyProvisional, snapshot.LatencyFromReceipt, startsSegment);
         points.Enqueue(point);
         previous = point;
     }

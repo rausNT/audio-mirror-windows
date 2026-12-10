@@ -319,8 +319,8 @@ static void TimingHistory()
     Near(history.AxisLimit(), 5, 0);
 
     history.Observe(100.8, Snapshot(100.8, 0.3, 0.1) with { SourceClockReliable = false }, newStream: false);
-    Check(history.Current is { Provisional: true, OffsetMs: 0.3 },
-        "A mapped sample remains visible while the source clock settles");
+    Check(history.Current is { Provisional: false, LatencyProvisional: true, OffsetMs: 0.3 },
+        "The relative timing of mapped outputs is available even while the source clock settles");
     history.Observe(101, Snapshot(101, 0, 0) with { RawPairOffsetMs = null, PairOffsetMs = null }, newStream: false);
     Check(history.Current is null && history.Points.Count() == 3, "Missing timing must leave a gap, never a zero");
     history.Observe(101.6, Snapshot(101.5, 0, 0), newStream: false);
@@ -349,6 +349,18 @@ static void TimingHistory()
     var clock = new AudioClockModel(48_000);
     clock.Observe(4800, 1000);
     Near(clock.ElapsedMs(2400, 1000.050), 100, 1e-8);
+
+    var receipts = new CaptureTimeline(48_000);
+    receipts.Observe(0, 480, 0, 3_019_000_000, 300, true, false);
+    Check(!receipts.HasRecentTimestamp(300.10) && receipts.BadTimestamps == 1,
+        "A capture timestamp 1.9 seconds in the future must be rejected");
+    Near(receipts.ReceiptLatencyMs(479.5, 300.10)!.Value, 100, 1e-8);
+    Check(receipts.ReceiptLatencyMs(480, 300.10) is null,
+        "The fallback must not attribute an unreceived frame to the previous packet");
+    var gap = receipts.Observe(480, 480, 9600, 0, 300.20, false, true);
+    Check(gap > 0 && receipts.ReceiptLatencyMs(480, 300.21) is null,
+        "Inserted silence must not look like a delivered packet");
+    Near(receipts.ReceiptLatencyMs(480 + gap, 300.21)!.Value, 10, 1e-8);
 }
 
 static void ListeningTest()

@@ -131,7 +131,7 @@ AudioMirror aligns the outputs automatically in shared-mode WASAPI. It timestamp
 
 The auto-sync status reports the estimated T2−T1 timing residual after manual offsets, the individual errors against the source-based targets, correction in ppm, and glitch counters. HDMI/DP raw values come from the driver when available. They have no confirmed unit or unknown-value convention in the Windows documentation and are used for diagnostics only.
 
-The Output timing chart shows up to 60 seconds of the estimated T2−T1 offset and the residual after accounting for the requested manual delays. Positive values indicate that T2 is behind. The second plot follows the time from the source frame timestamp to each output's WASAPI playback position. Its scale zooms around the displayed measurements. Pale traces indicate provisional timing. Gaps mark missing frame mappings or stream restarts.
+The Output timing chart shows up to 60 seconds of the estimated T2−T1 offset and the residual after accounting for the requested manual delays. Positive values indicate that T2 is behind. The second plot follows the time from the source frame timestamp to each output's WASAPI playback position. If the driver timestamp is unusable, it shows a labeled estimate starting from receipt of the actual packet. Its scale zooms around the displayed measurements. Pale traces indicate provisional timing. Gaps mark missing frame mappings, changes of time reference, or stream restarts.
 
 With mirroring and Split L/R on, select **Listen to sync** in the chart header. The eight-second test plays a left-to-right pass and four centered sounds through the selected source. Listen from your usual position for a smooth pass and single centered sounds.
 
