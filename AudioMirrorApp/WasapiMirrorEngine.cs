@@ -1,10 +1,34 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 
 namespace AudioMirrorApp;
 
 internal sealed class WasapiMirrorEngine : IDisposable
 {
+    private const int PumpIntervalMs = 4;
+    private const uint HighResolutionTimer = 0x00000002;
+    private const uint TimerModifyAndSynchronize = 0x00100002;
+
+    [DllImport("avrt.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr AvSetMmThreadCharacteristics(string taskName, ref uint taskIndex);
+
+    [DllImport("avrt.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool AvRevertMmThreadCharacteristics(IntPtr taskHandle);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern SafeWaitHandle CreateWaitableTimerEx(IntPtr attributes, string? name,
+        uint flags, uint access);
+
+    [DllImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetWaitableTimer(SafeWaitHandle timer, in long dueTime, int period,
+        IntPtr completion, IntPtr argument, [MarshalAs(UnmanagedType.Bool)] bool resume);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint WaitForSingleObject(SafeWaitHandle handle, uint timeout);
+
     private enum ChannelMode { Stereo, LeftToMono, RightToMono }
 
     internal sealed record SyncSnapshot(
@@ -55,7 +79,7 @@ internal sealed class WasapiMirrorEngine : IDisposable
                     CoreAudio.RefTimesPerSecond / 10, 0, waveFormat, ref session);
                 client.GetBufferSize(out var bufferFrames);
                 client.GetDevicePeriod(out var period, out _);
-                var targetSeconds = Math.Max(0.040, 4 * period / (double)CoreAudio.RefTimesPerSecond);
+                var targetSeconds = Math.Max(0.065, 4 * period / (double)CoreAudio.RefTimesPerSecond);
                 fillFrames = Math.Min(bufferFrames, (uint)Math.Ceiling(targetSeconds * format.SampleRate));
                 transfer = new byte[checked((int)fillFrames * format.BlockAlign)];
 
@@ -342,6 +366,7 @@ internal sealed class WasapiMirrorEngine : IDisposable
         CoreAudio.IMMDevice? secondTarget = null;
         CoreAudio.IMMDevice? thirdTarget = null;
         IntPtr waveFormat = IntPtr.Zero;
+        IntPtr audioTask = IntPtr.Zero;
         try
         {
             enumerator = CoreAudio.CreateDeviceEnumerator();
@@ -369,7 +394,7 @@ internal sealed class WasapiMirrorEngine : IDisposable
             timeline = new CaptureTimeline(Format.SampleRate);
             var session = Guid.Empty;
             captureAudioClient.Initialize(CoreAudio.ShareMode.Shared, CoreAudio.StreamFlags.Loopback,
-                CoreAudio.RefTimesPerSecond / 10, 0, waveFormat, ref session);
+                CoreAudio.RefTimesPerSecond / 4, 0, waveFormat, ref session);
             firstSink = new RenderSink(firstTarget, waveFormat, Format, firstGain, firstDelayMs,
                 splitLeftRight ? ChannelMode.LeftToMono : ChannelMode.Stereo);
             secondSink = new RenderSink(secondTarget, waveFormat, Format, secondGain, secondDelayMs,
@@ -382,6 +407,14 @@ internal sealed class WasapiMirrorEngine : IDisposable
             var captureServiceId = CoreAudio.IAudioCaptureClientId;
             captureAudioClient.GetService(ref captureServiceId, out var service);
             captureClient = (CoreAudio.IAudioCaptureClient)service;
+            uint taskIndex = 0;
+            audioTask = AvSetMmThreadCharacteristics("Pro Audio", ref taskIndex);
+            using var pumpTimer = CreateWaitableTimerEx(IntPtr.Zero, null, HighResolutionTimer,
+                TimerModifyAndSynchronize);
+            long firstTick = -PumpIntervalMs * TimeSpan.TicksPerMillisecond;
+            var useTimer = !pumpTimer.IsInvalid && SetWaitableTimer(pumpTimer, in firstTick,
+                PumpIntervalMs, IntPtr.Zero, IntPtr.Zero, false);
+
             firstSink.Prefill();
             secondSink.Prefill();
             thirdSink?.Prefill();
@@ -391,7 +424,7 @@ internal sealed class WasapiMirrorEngine : IDisposable
             captureAudioClient.Start();
             Volatile.Write(ref lastProgress, Stopwatch.GetTimestamp());
             started.SetResult();
-            CaptureLoop();
+            CaptureLoop(useTimer ? pumpTimer : null);
         }
         catch (Exception ex)
         {
@@ -402,6 +435,10 @@ internal sealed class WasapiMirrorEngine : IDisposable
         }
         finally
         {
+            if (audioTask != IntPtr.Zero)
+            {
+                AvRevertMmThreadCharacteristics(audioTask);
+            }
             ReleaseAudio();
             if (waveFormat != IntPtr.Zero)
             {
@@ -502,7 +539,7 @@ internal sealed class WasapiMirrorEngine : IDisposable
         return sourceEndpointVolumeInfo;
     }
 
-    private void CaptureLoop()
+    private void CaptureLoop(SafeWaitHandle? pumpTimer)
     {
         while (!cancellationRequested)
         {
@@ -545,7 +582,10 @@ internal sealed class WasapiMirrorEngine : IDisposable
             thirdSink?.Pump(history, timeline.Clock, sourceActive);
             PublishDiagnostics(Now(), sourceActive);
             Volatile.Write(ref lastProgress, Stopwatch.GetTimestamp());
-            Thread.Sleep(3);
+            if (pumpTimer is null || WaitForSingleObject(pumpTimer, 2 * PumpIntervalMs) == uint.MaxValue)
+            {
+                Thread.Sleep(PumpIntervalMs);
+            }
         }
     }
 

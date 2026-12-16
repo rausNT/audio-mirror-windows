@@ -82,7 +82,7 @@ internal sealed class AudioClockModel
 
 internal static class PlaybackSync
 {
-    public const double BufferSeconds = 0.100;
+    public const double BufferSeconds = 0.140;
 
     public static double SourcePosition(AudioClockModel source, double playbackTime, double manualDelayMs) =>
         source.FrameAt(playbackTime - BufferSeconds - manualDelayMs / 1000.0);
