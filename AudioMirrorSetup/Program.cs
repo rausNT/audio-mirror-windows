@@ -8,10 +8,12 @@ namespace AudioMirrorSetup;
 internal static class Program
 {
     private const string AppName = "AudioMirror";
-    private const string DisplayVersion = "0.9.25";
+    private const string DisplayVersion = "0.9.26";
     private const string RepositoryUrl = "https://github.com/rausNT/audio-mirror-windows";
     private const string ReleaseSummary =
         "Changes in this update:\n" +
+        "- Improves audio buffering to reduce interruptions during playback.\n" +
+        "- Adds automatic output synchronization, timing charts, and a listening test.\n" +
         "- Reworks the main window into a left-navigation layout with a larger default workspace.\n" +
         "- Automatically unmutes selected target devices at start if Windows leaves them muted or at 0%.\n" +
         "- Keeps Source mute under Windows keyboard control while mirroring.\n" +
